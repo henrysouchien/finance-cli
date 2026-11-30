@@ -1,0 +1,5 @@
+-- Implemented in finance_cli.db so the sync-tracked import_batches triggers can be
+-- recreated from the live table schema after adding the tie-out columns
+-- (account_id, section_key, section_pages, opening_balance_cents, tieout_method,
+-- tieout_json) and replacing idx_import_batches_hash_backend with a unique index on
+-- (file_hash_sha256, bank_parser, IFNULL(section_key, '')).

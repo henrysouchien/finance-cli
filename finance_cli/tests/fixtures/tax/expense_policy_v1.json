@@ -1,0 +1,87 @@
+{
+  "schema_version": "ExpensePolicyV1",
+  "canonical_fact_keys": {
+    "commingling_business_on_personal": "commingling.business_on_personal",
+    "commingling_personal_on_business": "commingling.personal_on_business",
+    "business_income_matchers": "business.income_matchers",
+    "home_office_method": "home_office.method",
+    "expense_policy_prefix": "expense_policy."
+  },
+  "forbidden_legacy_ledger_keys": [
+    "commingling.business_in_personal_accounts",
+    "income_sources.business",
+    "personal_only"
+  ],
+  "valid_policies": [
+    {
+      "fact_key": "expense_policy.telecom_phone",
+      "home_office_method": "simplified",
+      "input": {
+        "match_kind": "vendor",
+        "match_spec": "VERIZON",
+        "business_pct_bp": 5000,
+        "treatment": "ledger",
+        "category": "Utilities",
+        "schedule_c_line": "25",
+        "rationale": "50% business use of mobile phone"
+      },
+      "expected_treatment": "ledger"
+    },
+    {
+      "fact_key": "expense_policy.home_rent",
+      "home_office_method": "simplified",
+      "input": {
+        "match_kind": "category",
+        "match_spec": "Rent",
+        "business_pct_bp": 1500,
+        "rationale": "Home apartment rent; routed to Form 8829 / line 30"
+      },
+      "expected_treatment": "filing_adjustment"
+    },
+    {
+      "fact_key": "expense_policy.personal_groceries",
+      "home_office_method": "none",
+      "input": {
+        "match_kind": "category",
+        "match_spec": "Groceries",
+        "business_pct_bp": 0,
+        "treatment": "ledger",
+        "rationale": "100% personal family groceries (personal_only is business_pct_bp=0)"
+      },
+      "expected_treatment": "ledger"
+    }
+  ],
+  "valid_facts": {
+    "commingling.business_on_personal": true,
+    "business.income_matchers": [
+      {
+        "match_kind": "description_regex",
+        "match_spec": "STRIPE TRANSFER",
+        "rationale": "Stripe processor payouts for consulting revenue"
+      }
+    ]
+  },
+  "invalid_policies": [
+    {
+      "fact_key": "expense_policy.bad_bp",
+      "home_office_method": "none",
+      "input": {
+        "match_kind": "vendor",
+        "match_spec": "ACME",
+        "business_pct_bp": 15000,
+        "rationale": "Exceeds 10000 bp"
+      }
+    },
+    {
+      "fact_key": "expense_policy.home_rent",
+      "home_office_method": "simplified",
+      "input": {
+        "match_kind": "category",
+        "match_spec": "Rent",
+        "business_pct_bp": 2000,
+        "treatment": "ledger",
+        "rationale": "Cannot use ledger split treatment for home rent when home_office.method is set"
+      }
+    }
+  ]
+}

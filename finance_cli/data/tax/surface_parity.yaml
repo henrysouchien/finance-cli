@@ -1,0 +1,125 @@
+# CLI <-> MCP parity map for every `tax` leaf (TAXPREP_E2E 04 W-F / W18, 00-OVERVIEW C17).
+#
+# Keys are the parser `command_name` of each leaf under `finance_cli tax ...`.
+# Every leaf is either twinned with a registered MCP tool (`mcp_tool`) or declared
+# `cli_only: true` with a `reason`.
+#
+# `regulated_scope` here is a *declaration* that the parity test checks against
+# `ToolMetadata.regulated_scope` for the named MCP tool (the single source of truth,
+# C17). It is not read by the gateway: `REGULATED_SCOPE_EXCLUDED_TOOLS`,
+# `WEB_EXCLUDED_TOOLS` and `BRIDGE_TOOLS` are derived from the registry flag alone.
+# Gated (`true`) tools run `require_prep_mode` and are hidden from CashNerd-operated
+# consumer chat; read-only gated tools (`tax_review_gate_status`) stay `read_only`.
+version: 1
+leaves:
+  # --- 03: filing bridge -------------------------------------------------
+  tax.filing-export: {mcp_tool: tax_filing_export, regulated_scope: true}
+  tax.adjustments.approve: {mcp_tool: tax_adjustments_approve, regulated_scope: true}
+  tax.adjustments.propose: &cli_only_adjustments
+    cli_only: true
+    regulated_scope: false
+    reason: Proposal drafting is an operator/CLI step; the agent-facing write is `tax_adjustments_approve`.
+  tax.adjustments.reject: *cli_only_adjustments
+  tax.adjustments.list: *cli_only_adjustments
+  tax.prior-year.import: {mcp_tool: tax_prior_year_import, regulated_scope: true}
+  tax.prior-year.show:
+    cli_only: true
+    regulated_scope: false
+    reason: Read-only prior-year view with no MCP twin scheduled; use the CLI.
+  tax.payments.verify: {mcp_tool: tax_payments_verify, regulated_scope: true}
+  tax.payments.add: &cli_only_payments
+    cli_only: true
+    regulated_scope: false
+    reason: Payment rows are entered by the operator on the CLI; agents verify them through `tax_payments_verify`.
+  tax.payments.exclude: *cli_only_payments
+  tax.payments.list: *cli_only_payments
+  tax.payments.suggest: *cli_only_payments
+  tax.carryforwards.list: &cli_only_carryforwards
+    cli_only: true
+    regulated_scope: false
+    reason: Carryforward administration is CLI-only; the frozen snapshot carries the confirmed values.
+  tax.carryforwards.confirm: *cli_only_carryforwards
+  tax.carryforwards.set: *cli_only_carryforwards
+  tax.home-office.compare:
+    cli_only: true
+    regulated_scope: false
+    reason: Read-only comparison surfaced to agents through `explainer.json` in the presend packet.
+  tax.map.rollover:
+    cli_only: true
+    regulated_scope: false
+    reason: Schedule C map rollover is an operator maintenance step.
+  tax.tables.verify: &cli_only_tables
+    cli_only: true
+    regulated_scope: false
+    reason: Year-table verification is an operator step against live official sources.
+  tax.tables.diff: *cli_only_tables
+  tax.readiness:
+    cli_only: true
+    regulated_scope: false
+    reason: Readiness is read through the coaching tools (`coach_tax_readiness`) and the CLI; no dedicated MCP twin.
+
+  # --- prep mode, intake, profile ---------------------------------------
+  tax.prep.status: {mcp_tool: tax_prep_status, regulated_scope: false}
+  tax.prep.enable:
+    cli_only: true
+    regulated_scope: false
+    reason: Enabling prep mode is the user's own opt-in; no agent tool may flip it.
+  tax.intake.next: {mcp_tool: tax_intake_next, regulated_scope: false}
+  tax.intake.answer: {mcp_tool: tax_intake_answer, regulated_scope: false}
+  tax.intake.rollover: {mcp_tool: tax_intake_rollover, regulated_scope: false}
+  tax.profile.get: {mcp_tool: tax_profile_get, regulated_scope: false}
+  tax.profile.list: {mcp_tool: tax_profile_list, regulated_scope: false}
+  tax.profile.set: {mcp_tool: tax_profile_set, regulated_scope: false}
+
+  # --- 02: sources and documents ----------------------------------------
+  tax.sources.add: &cli_only_sources
+    cli_only: true
+    regulated_scope: false
+    reason: Source manifest administration is a CLI step (`tax connect` is the read view over it).
+  tax.sources.candidates: *cli_only_sources
+  tax.sources.dismiss: *cli_only_sources
+  tax.sources.link: *cli_only_sources
+  tax.sources.list: *cli_only_sources
+  tax.sources.mark: *cli_only_sources
+  tax.sources.status: *cli_only_sources
+  tax.doc.attest-none: &cli_only_docs
+    cli_only: true
+    regulated_scope: false
+    reason: Document leaves take or emit server-local file paths (`--file`, `--payload`); CLI-only.
+  tax.doc.expectations.add: *cli_only_docs
+  tax.doc.expected: *cli_only_docs
+  tax.doc.import: *cli_only_docs
+  tax.doc.list: *cli_only_docs
+  tax.doc.recheck-corrected: *cli_only_docs
+  tax.doc.reconcile: *cli_only_docs
+  tax.doc.show: *cli_only_docs
+  tax.doc.verify: *cli_only_docs
+
+  # --- 03: closeout ------------------------------------------------------
+  tax.closeout.manifest: {mcp_tool: tax_closeout, regulated_scope: true}
+  tax.closeout.record-filing: {mcp_tool: tax_closeout, regulated_scope: true}
+  tax.closeout.finalize: {mcp_tool: tax_closeout, regulated_scope: true}
+  tax.closeout.checklist: {mcp_tool: tax_closeout_checklist, regulated_scope: false}
+
+  # --- 04: review gate ---------------------------------------------------
+  tax.review.plan: {mcp_tool: tax_review, regulated_scope: true}
+  tax.review.submit: {mcp_tool: tax_review, regulated_scope: true}
+  tax.review.item: {mcp_tool: tax_review, regulated_scope: true}
+  tax.review.item-add: {mcp_tool: tax_review, regulated_scope: true}
+  tax.review.disposition: {mcp_tool: tax_review, regulated_scope: true}
+  tax.gate: {mcp_tool: tax_review_gate_status, regulated_scope: true}
+  tax.handoff: {mcp_tool: tax_handoff, regulated_scope: true}
+  tax.entry.verify: {mcp_tool: tax_entry_verify, regulated_scope: true}
+  tax.presend-packet: {mcp_tool: tax_presend_packet, regulated_scope: true}
+  tax.gate-event.record: {mcp_tool: tax_gate_event_record, regulated_scope: true}
+  tax.gates.set: {mcp_tool: tax_gates_set, regulated_scope: true}
+  tax.gates.show: {mcp_tool: tax_gates_show, regulated_scope: false}
+  tax.deadline: {mcp_tool: tax_deadline, regulated_scope: false}
+
+  # --- 04: hostility, driver, acquisition -------------------------------
+  tax.hostility.list: {mcp_tool: tax_hostility, regulated_scope: false}
+  tax.hostility.show: {mcp_tool: tax_hostility, regulated_scope: false}
+  tax.hostility.set: {mcp_tool: tax_hostility, regulated_scope: false}
+  tax.driver-brief: {mcp_tool: tax_driver_brief, regulated_scope: false}
+  tax.connect: {mcp_tool: tax_connect, regulated_scope: false}
+  tax.fetch: {mcp_tool: tax_fetch, regulated_scope: false}

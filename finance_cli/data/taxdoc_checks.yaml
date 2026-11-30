@@ -1,0 +1,16 @@
+# Cross-foot rules operate on cited extraction values, never broker names.
+version: 1
+rules:
+  - id: qualified_dividends
+    kind: less_equal
+    doc_types: [1099-DIV, composite]
+    left: 1b
+    right: 1a
+  - id: category_totals
+    kind: category_totals
+    fields: [proceeds_cents, basis_cents, adj_cents, gain_loss_cents]
+    # Printed totals: box.category + box.field, or category:<category>:<field>.
+  - id: count_mismatch
+    kind: row_count
+    worksheet_codes: [worksheet_row_count, 8949_row_count]
+    composite_codes: [composite_row_count]

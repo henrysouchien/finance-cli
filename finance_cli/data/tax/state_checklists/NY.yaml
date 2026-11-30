@@ -1,0 +1,52 @@
+# New York state / New York City review checklist (04 W-C A5 / W4).
+# Seed for `jurisdiction: US-NY`. Other states report `not_supported` and the
+# reviewer must record A5 as `not_performed` with that reason.
+jurisdiction: US-NY
+version: 1
+
+checks:
+  - id: NY-1
+    title: IT-201 resident return completeness
+    severity: blocker
+    required: true
+    description: >-
+      Confirm the full-year resident return is complete: residency status and NYC resident
+      answers, NY standard-vs-itemized choice, NY additions/subtractions, and that the NY
+      summary agrees with the federal AGI carried onto IT-201.
+    evidence_required: New York Tax Summary capture and the Full-Year Resident / New York City Resident page readbacks.
+  - id: NY-2
+    title: IT-214 real property tax credit test
+    severity: major
+    required: true
+    description: >-
+      Apply the IT-214 eligibility tests (income ceiling, property type and rent/property-tax
+      qualification, age/residence requirements) and confirm the credit is claimed or
+      deliberately not claimed with the reason recorded.
+    evidence_required: IT-214 instructions URL with as_of date and the New York Real Property Tax Credit page readback.
+  - id: NY-3
+    title: IT-215 earned income credit and NYC EIC childless cap
+    severity: major
+    required: true
+    description: >-
+      Test IT-215 eligibility against the federal EIC result, including the NYC earned
+      income credit and the childless-filer cap, and confirm the computed amount.
+    evidence_required: IT-215 instructions URL with as_of date and the New York Credits page readback.
+  - id: NY-4
+    title: IT-204-LL, NYC UBT and MCTMT threshold tests
+    severity: blocker
+    required: true
+    description: >-
+      Test the IT-204-LL annual filing fee, the NYC unincorporated business tax and the
+      MCTMT thresholds against the business income and entity type; each applicable
+      filing is made or recorded as a side filing, and non-applicability is justified.
+    evidence_required: Threshold values with source URL and as_of date, and the computed business income used for each test.
+  - id: NY-5
+    title: NY payments tie-out
+    severity: blocker
+    required: true
+    description: >-
+      Every NY payment on the New York Payments page (IT-370 extension payment, estimated
+      payments, bill payments) ties to a verified `tax_payments` row with
+      `designation_verified=1` and `included_in_filing=1`; pre-populated software credits
+      are verified against the agency record or cleared.
+    evidence_required: tax_payments row ids and the New York Payments page readback.

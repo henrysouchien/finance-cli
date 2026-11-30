@@ -1,0 +1,421 @@
+"""Tax intake question catalog (pure data; no merchants, no percentages).
+
+Each entry is a plain literal so the catalog stays importable in sandboxed and compiled
+builds. The ``fact_key`` namespace is the interface consumed by ``tax_profile`` and by the
+Ledger plan's ``rulings propose --from-intake``.
+
+Entry shape::
+
+    {
+        "fact_key": str,
+        "section": one of SECTIONS,
+        "prompt_plain": str,
+        "why_it_matters": str,
+        "answer_type": "bool" | "enum" | "int_cents" | "bp" | "int" | "text" | "list" | "object",
+        "options": [{"value": ..., "label": ..., "impact_hint": ...}],   # enum only, else []
+        "applies_if": [{"fact_key": str, "op": "==" | "!=" | "in" | "truthy", "value": ...}],
+        "reuse": "sticky" | "reconfirm" | "volatile",
+        "evidence_required": "none" | "ledger_tie" | "document" | "attest",
+    }
+
+``applies_if`` conditions are ANDed against the year's live facts. ``expense_policy.<family>``
+keys are an open set validated by ``finance_cli.tax_intake.normalize_and_validate_expense_policy``
+and are intentionally not catalogued.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+SECTIONS: tuple[str, ...] = (
+    "identity",
+    "institutions",
+    "commingling",
+    "business",
+    "expense_policy",
+    "home_office",
+    "health",
+    "assets",
+)
+
+ANSWER_TYPES: tuple[str, ...] = ("bool", "enum", "int_cents", "bp", "int", "text", "list", "object")
+REUSE_MODES: tuple[str, ...] = ("sticky", "reconfirm", "volatile")
+EVIDENCE_REQUIREMENTS: tuple[str, ...] = ("none", "ledger_tie", "document", "attest")
+APPLIES_IF_OPS: tuple[str, ...] = ("==", "!=", "in", "truthy")
+
+QUESTIONS: tuple[dict[str, Any], ...] = (
+    # ------------------------------------------------------------------ identity
+    {
+        "fact_key": "identity.filing_status",
+        "section": "identity",
+        "prompt_plain": "What is your federal filing status for this tax year?",
+        "why_it_matters": "Selects the standard deduction, tax brackets and the QBI threshold used in every estimate.",
+        "answer_type": "enum",
+        "options": [
+            {"value": "single", "label": "Single", "impact_hint": "Single brackets and standard deduction"},
+            {
+                "value": "mfj",
+                "label": "Married filing jointly",
+                "impact_hint": "Joint brackets; spouse income must be included",
+            },
+            {
+                "value": "mfs",
+                "label": "Married filing separately",
+                "impact_hint": "Separate brackets; several credits are limited",
+            },
+            {
+                "value": "hoh",
+                "label": "Head of household",
+                "impact_hint": "Requires a qualifying dependent; larger standard deduction",
+            },
+            {
+                "value": "qss",
+                "label": "Qualifying surviving spouse",
+                "impact_hint": "Not modeled by the estimator; produces a refusal with a next step",
+            },
+        ],
+        "applies_if": [],
+        "reuse": "sticky",
+        "evidence_required": "none",
+    },
+    {
+        "fact_key": "identity.dependents",
+        "section": "identity",
+        "prompt_plain": "How many dependents will you claim?",
+        "why_it_matters": "Dependents change credits and may change filing status eligibility.",
+        "answer_type": "int",
+        "options": [],
+        "applies_if": [],
+        "reuse": "reconfirm",
+        "evidence_required": "none",
+    },
+    {
+        "fact_key": "identity.state",
+        "section": "identity",
+        "prompt_plain": "Which state do you file a resident return in? (two-letter code)",
+        "why_it_matters": "The estimator supports only some states; any other state is refused rather than estimated.",
+        "answer_type": "text",
+        "options": [],
+        "applies_if": [],
+        "reuse": "sticky",
+        "evidence_required": "none",
+    },
+    {
+        "fact_key": "identity.locality",
+        "section": "identity",
+        "prompt_plain": "Which city or locality tax applies to you? (for example NYC, or none)",
+        "why_it_matters": "New York residents owe a local income tax that changes the total estimate.",
+        "answer_type": "text",
+        "options": [],
+        "applies_if": [{"fact_key": "identity.state", "op": "==", "value": "NY"}],
+        "reuse": "sticky",
+        "evidence_required": "none",
+    },
+    {
+        "fact_key": "identity.timezone",
+        "section": "identity",
+        "prompt_plain": "Which timezone should deadlines and cutoffs be computed in? (IANA name)",
+        "why_it_matters": "Filing deadlines and gate timestamps are evaluated in your local time.",
+        "answer_type": "text",
+        "options": [],
+        "applies_if": [],
+        "reuse": "sticky",
+        "evidence_required": "none",
+    },
+    {
+        "fact_key": "identity.extension_filed",
+        "section": "identity",
+        "prompt_plain": "Have you filed an extension for this tax year?",
+        "why_it_matters": "An extension moves the filing deadline but not the payment deadline.",
+        "answer_type": "bool",
+        "options": [],
+        "applies_if": [],
+        "reuse": "volatile",
+        "evidence_required": "none",
+    },
+    {
+        "fact_key": "identity.prior_year_folder",
+        "section": "identity",
+        "prompt_plain": "Which folder holds your prior-year return and tax documents?",
+        "why_it_matters": "The agent searches only this folder for prior-year material instead of scanning your home directory.",
+        "answer_type": "text",
+        "options": [],
+        "applies_if": [],
+        "reuse": "sticky",
+        "evidence_required": "none",
+    },
+    # -------------------------------------------------------------- institutions
+    {
+        "fact_key": "institutions.inventory_confirmed",
+        "section": "institutions",
+        "prompt_plain": (
+            "Confirm the institution list is complete: every bank, card, store card, wallet, brokerage, "
+            "crypto account, closed account and second profile for this year."
+        ),
+        "why_it_matters": "Completeness is never claimed while an account you remember later is missing from the inventory.",
+        "answer_type": "bool",
+        "options": [],
+        "applies_if": [],
+        "reuse": "volatile",
+        "evidence_required": "attest",
+    },
+    {
+        "fact_key": "institutions.second_profiles",
+        "section": "institutions",
+        "prompt_plain": "List any second logins or profiles (spouse, old email, other country) that hold accounts.",
+        "why_it_matters": "Accounts under a second profile are the most common source of forgotten statements.",
+        "answer_type": "list",
+        "options": [],
+        "applies_if": [],
+        "reuse": "reconfirm",
+        "evidence_required": "none",
+    },
+    # -------------------------------------------------------------- commingling
+    {
+        "fact_key": "commingling.business_on_personal",
+        "section": "commingling",
+        "prompt_plain": "Did business income or expenses run through your personal accounts or cards?",
+        "why_it_matters": "Business activity on personal accounts must be separated before Schedule C totals are trusted.",
+        "answer_type": "bool",
+        "options": [],
+        "applies_if": [],
+        "reuse": "reconfirm",
+        "evidence_required": "none",
+    },
+    {
+        "fact_key": "commingling.personal_on_business",
+        "section": "commingling",
+        "prompt_plain": "Did personal spending run through your business accounts or cards?",
+        "why_it_matters": "Personal spending on business accounts would otherwise be deducted as a business expense.",
+        "answer_type": "bool",
+        "options": [],
+        "applies_if": [],
+        "reuse": "reconfirm",
+        "evidence_required": "none",
+    },
+    # ---------------------------------------------------------------- business
+    {
+        "fact_key": "business.entity_type",
+        "section": "business",
+        "prompt_plain": "How is your business organized?",
+        "why_it_matters": "Entity type decides whether the activity belongs on Schedule C at all.",
+        "answer_type": "enum",
+        "options": [
+            {"value": "sole_prop", "label": "Sole proprietorship", "impact_hint": "Reported on Schedule C"},
+            {
+                "value": "single_member_llc",
+                "label": "Single-member LLC (disregarded)",
+                "impact_hint": "Reported on Schedule C",
+            },
+            {
+                "value": "multi_member_llc",
+                "label": "Multi-member LLC / partnership",
+                "impact_hint": "Not Schedule C; needs a partnership return",
+            },
+            {"value": "s_corp", "label": "S corporation", "impact_hint": "Not Schedule C; needs a corporate return"},
+            {"value": "c_corp", "label": "C corporation", "impact_hint": "Not Schedule C; needs a corporate return"},
+        ],
+        "applies_if": [],
+        "reuse": "sticky",
+        "evidence_required": "none",
+    },
+    {
+        "fact_key": "business.revenue_platforms",
+        "section": "business",
+        "prompt_plain": "Which platforms or processors pay you business revenue? (for example Stripe, PayPal, Venmo)",
+        "why_it_matters": "Each platform becomes a source whose statements and 1099-K forms must be acquired.",
+        "answer_type": "list",
+        "options": [],
+        "applies_if": [],
+        "reuse": "reconfirm",
+        "evidence_required": "none",
+    },
+    {
+        "fact_key": "business.income_matchers",
+        "section": "business",
+        "prompt_plain": "Which deposits are business income? Describe each as a match rule with a short reason.",
+        "why_it_matters": "Credits that match are classified as business income instead of transfers or personal deposits.",
+        "answer_type": "list",
+        "options": [],
+        "applies_if": [],
+        "reuse": "reconfirm",
+        "evidence_required": "none",
+    },
+    {
+        "fact_key": "business.employees",
+        "section": "business",
+        "prompt_plain": "Did the business pay any employees (not contractors) this year?",
+        "why_it_matters": "Employees add payroll tax filings that the estimator does not model.",
+        "answer_type": "bool",
+        "options": [],
+        "applies_if": [],
+        "reuse": "reconfirm",
+        "evidence_required": "none",
+    },
+    {
+        "fact_key": "business.other_income_types",
+        "section": "business",
+        "prompt_plain": "Did you have other income this year (W-2 wages, rental, capital gains, K-1, unemployment)?",
+        "why_it_matters": "Income types the estimator does not model make the total refuse instead of misleading you.",
+        "answer_type": "list",
+        "options": [],
+        "applies_if": [],
+        "reuse": "volatile",
+        "evidence_required": "none",
+    },
+    {
+        "fact_key": "business.naics",
+        "section": "business",
+        "prompt_plain": "What is your six-digit NAICS business code?",
+        "why_it_matters": "Printed on Schedule C line B and used to pick expense defaults.",
+        "answer_type": "text",
+        "options": [],
+        "applies_if": [],
+        "reuse": "sticky",
+        "evidence_required": "none",
+    },
+    # ------------------------------------------------------------- home office
+    {
+        "fact_key": "home_office.method",
+        "section": "home_office",
+        "prompt_plain": "Do you claim a home office, and if so which method?",
+        "why_it_matters": "Decides whether home rent and utilities become a filing adjustment instead of ledger expenses.",
+        "answer_type": "enum",
+        "options": [
+            {"value": "none", "label": "No home office", "impact_hint": "No home-office deduction"},
+            {
+                "value": "simplified",
+                "label": "Simplified method",
+                "impact_hint": "Flat rate per square foot, capped at 300 sq ft",
+            },
+            {
+                "value": "actual",
+                "label": "Actual expenses (Form 8829)",
+                "impact_hint": "Business-use share of rent, utilities and other home costs",
+            },
+        ],
+        "applies_if": [],
+        "reuse": "reconfirm",
+        "evidence_required": "none",
+    },
+    {
+        "fact_key": "home_office.exclusive_use",
+        "section": "home_office",
+        "prompt_plain": "Do you use the office space regularly and exclusively for business?",
+        "why_it_matters": "Exclusive and regular use is a legal condition of the deduction.",
+        "answer_type": "bool",
+        "options": [],
+        "applies_if": [{"fact_key": "home_office.method", "op": "in", "value": ["simplified", "actual"]}],
+        "reuse": "reconfirm",
+        "evidence_required": "attest",
+    },
+    {
+        "fact_key": "home_office.office_sqft",
+        "section": "home_office",
+        "prompt_plain": "How many square feet is the office space?",
+        "why_it_matters": "The simplified method multiplies this by a flat rate; the actual method uses it for the business share.",
+        "answer_type": "int",
+        "options": [],
+        "applies_if": [{"fact_key": "home_office.method", "op": "in", "value": ["simplified", "actual"]}],
+        "reuse": "sticky",
+        "evidence_required": "none",
+    },
+    {
+        "fact_key": "home_office.total_sqft",
+        "section": "home_office",
+        "prompt_plain": "How many total square feet is your home?",
+        "why_it_matters": "The actual method needs office size divided by total home size to compute the business share.",
+        "answer_type": "int",
+        "options": [],
+        "applies_if": [{"fact_key": "home_office.method", "op": "==", "value": "actual"}],
+        "reuse": "sticky",
+        "evidence_required": "none",
+    },
+    {
+        "fact_key": "home_office.same_space_as_prior_year",
+        "section": "home_office",
+        "prompt_plain": "Is the office the same space you claimed last year?",
+        "why_it_matters": "A changed space invalidates last year's ratio and depreciation carry-over.",
+        "answer_type": "bool",
+        "options": [],
+        "applies_if": [{"fact_key": "home_office.method", "op": "in", "value": ["simplified", "actual"]}],
+        "reuse": "volatile",
+        "evidence_required": "none",
+    },
+    # ------------------------------------------------------------------ health
+    {
+        "fact_key": "health.coverage_type",
+        "section": "health",
+        "prompt_plain": "How were you covered by health insurance this year?",
+        "why_it_matters": "Only self-paid marketplace or other coverage can support a self-employed health insurance deduction.",
+        "answer_type": "enum",
+        "options": [
+            {"value": "none", "label": "No coverage", "impact_hint": "No premium deduction"},
+            {"value": "medicaid", "label": "Medicaid", "impact_hint": "No premium deduction"},
+            {"value": "marketplace", "label": "Marketplace plan", "impact_hint": "Premiums may be deductible"},
+            {"value": "employer", "label": "Employer plan", "impact_hint": "Premiums are normally not self-employed deductible"},
+            {"value": "other", "label": "Other self-paid plan", "impact_hint": "Premiums may be deductible"},
+        ],
+        "applies_if": [],
+        "reuse": "reconfirm",
+        "evidence_required": "none",
+    },
+    {
+        "fact_key": "health.premiums_paid",
+        "section": "health",
+        "prompt_plain": "How much did you actually pay in health insurance premiums this year, and which payments show it?",
+        "why_it_matters": "An unverified premium would become a deduction with no supporting payment.",
+        "answer_type": "object",
+        "options": [],
+        "applies_if": [{"fact_key": "health.coverage_type", "op": "in", "value": ["marketplace", "other"]}],
+        "reuse": "volatile",
+        "evidence_required": "ledger_tie",
+    },
+    {
+        "fact_key": "insurance.policies",
+        "section": "health",
+        "prompt_plain": "Which other insurance policies do you pay for yourself? (disability, long-term care, ...)",
+        "why_it_matters": "Some policy types affect deductions; others are personal and must stay out of business expenses.",
+        "answer_type": "list",
+        "options": [],
+        "applies_if": [],
+        "reuse": "reconfirm",
+        "evidence_required": "none",
+    },
+    # ------------------------------------------------------------------ assets
+    {
+        "fact_key": "assets.digital_assets",
+        "section": "assets",
+        "prompt_plain": "Did you sell, exchange, receive or otherwise dispose of digital assets this year?",
+        "why_it_matters": "The return asks this question directly and crypto activity needs separate gain reporting.",
+        "answer_type": "bool",
+        "options": [],
+        "applies_if": [],
+        "reuse": "volatile",
+        "evidence_required": "none",
+    },
+    {
+        "fact_key": "assets.foreign_accounts",
+        "section": "assets",
+        "prompt_plain": "Do you hold any financial accounts outside the United States?",
+        "why_it_matters": "Foreign accounts can trigger FBAR and FATCA reporting regardless of income.",
+        "answer_type": "bool",
+        "options": [],
+        "applies_if": [],
+        "reuse": "reconfirm",
+        "evidence_required": "none",
+    },
+    {
+        "fact_key": "assets.foreign_accounts_detail",
+        "section": "assets",
+        "prompt_plain": "Describe each foreign account: institution, country and the highest balance during the year.",
+        "why_it_matters": "Reporting thresholds depend on the aggregate maximum balance.",
+        "answer_type": "text",
+        "options": [],
+        "applies_if": [{"fact_key": "assets.foreign_accounts", "op": "==", "value": True}],
+        "reuse": "reconfirm",
+        "evidence_required": "none",
+    },
+)
+
+QUESTIONS_BY_KEY: dict[str, dict[str, Any]] = {question["fact_key"]: question for question in QUESTIONS}

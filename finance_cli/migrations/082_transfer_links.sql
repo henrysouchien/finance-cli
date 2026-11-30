@@ -1,0 +1,2 @@
+-- Special migration handled in finance_cli.db.
+-- Creates the synced transfer_links table, its indexes, updated_at trigger, and _sync_changelog triggers.

@@ -1,0 +1,2 @@
+-- Special migration handled in finance_cli.db.
+-- Creates the synced ledger_batches and ledger_batch_rows tables and their _sync_changelog triggers.

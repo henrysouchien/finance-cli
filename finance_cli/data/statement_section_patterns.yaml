@@ -1,0 +1,44 @@
+# Packaged default section-marker pack for multi-account PDF statements.
+# Matching is case-insensitive. Per-user additions live in the DB-resident
+# `settings` key `statement_section_patterns` (see `ingest sections patterns add`);
+# this file is read-only packaged defaults.
+markers:
+  checking:
+    - "checking\\s+account"
+    - "checking\\s+ending"
+    - "\\bchecking\\b"
+  savings:
+    - "savings\\s+account"
+    - "savings\\s+ending"
+    - "\\bsavings\\b"
+  credit_card:
+    - "credit\\s+card\\s+account"
+    - "credit\\s+card"
+    - "card\\s+account\\s+ending"
+    - "\\bcredit\\s+card\\b"
+  summary:
+    - "account\\s+summary"
+    - "summary\\s+of\\s+accounts"
+    - "statement\\s+summary"
+    - "account\\s+overview"
+non_ledger:
+  check_images:
+    - "check\\s+images"
+    - "images\\s+of\\s+checks"
+    - "cancelled\\s+checks"
+    - "canceled\\s+checks"
+  disclosures:
+    - "\\bdisclosures\\b"
+    - "terms\\s+and\\s+conditions"
+    - "important\\s+information"
+    - "privacy\\s+notice"
+  how_to_balance:
+    - "how\\s+to\\s+balance"
+    - "balance\\s+your\\s+account"
+    - "reconcile\\s+your\\s+account"
+last4_patterns:
+  - "(?:account|card)\\s*(?:number|no\\.?|#)?\\s*(?:ending(?:\\s+in)?|ends\\s+in)?\\s*[:#]?\\s*[*xX-]*\\s*(\\d{4,})\\b"
+  - "ending\\s+(?:in\\s+)?(\\d{4})\\b"
+  - "\\*{2,}\\s*(\\d{4})\\b"
+  - "x{2,}\\s*(\\d{4})\\b"
+ledger_row_pattern: "^\\s*(?:\\d{1,2}/\\d{1,2}(?:/\\d{2,4})?|\\d{4}-\\d{2}-\\d{2})\\b.*-?\\$?\\(?\\d[\\d,]*\\.\\d{2}\\)?\\s*$"

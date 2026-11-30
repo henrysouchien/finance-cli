@@ -1,0 +1,34 @@
+# Packaged issuer-family defaults only. Per-user additions live in settings.
+expectations:
+  - source_kind: brokerage
+    doc_type: composite
+    fetch_recipe: brokerage-tax-documents
+    corrected_check_after: "{next_year}-03-15"
+  - source_kind: brokerage
+    doc_type: "5498"
+    condition: retirement.has_ira
+    fetch_recipe: brokerage-ira-tax-documents
+    corrected_check_after: "{next_year}-06-01"
+  - source_kind: brokerage
+    doc_type: 8949-worksheet
+    condition: investments.has_trades
+    fetch_recipe: brokerage-trade-worksheet
+    corrected_check_after: "{next_year}-03-15"
+  - source_kind: brokerage
+    doc_type: 1256-worksheet
+    condition: investments.has_options
+    fetch_recipe: brokerage-section-1256-worksheet
+    corrected_check_after: "{next_year}-03-15"
+  - source_kind: brokerage
+    doc_type: fx-worksheet
+    condition: investments.has_forex
+    fetch_recipe: brokerage-forex-worksheet
+    corrected_check_after: "{next_year}-03-15"
+  - source_kind: bank
+    doc_type: 1099-INT
+    fetch_recipe: bank-tax-documents
+    corrected_check_after: "{next_year}-03-15"
+  - source_kind: payment_processor
+    doc_type: 1099-K
+    fetch_recipe: processor-tax-documents
+    corrected_check_after: "{next_year}-03-15"

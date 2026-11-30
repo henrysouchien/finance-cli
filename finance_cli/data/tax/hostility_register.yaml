@@ -1,0 +1,154 @@
+# Automation-hostility register (W16): per-site acquisition rules for drivers. Shipped defaults only;
+# per-user changes live in the DB table `tax_policy_overrides` (`tax hostility set`), never in this file.
+#
+# site:             lowercase slug; matches a fetch-recipe slug (fetch_recipes.yaml) or an `aliases` entry
+#                   after casefolding and removing punctuation/spaces from tax_sources.institution_name.
+# mode:             the shared access-mode enum (finance_cli.tax_constants.ACCESS_MODES):
+#                   managed | relay | phone_mirror | api | manual_upload | plaid_statements
+# techniques:       acquisition techniques in preference order (see fetch_recipes.yaml for the shared enum).
+# hazards:          known automation hazards of the site.
+# idle_timeout_min: session idle timeout in minutes; null when unknown.
+# policy:           attestations: stop; interstitial: stop_and_report (never bypass third-party income or
+#                   identity interstitials with direct URLs); never: actions a driver must not take on the site.
+# Generic site rules only: no customer-specific identifiers, account suffixes, or merchant names.
+version: 1
+sites:
+  - site: chase
+    aliases: [chase, jpmorganchase, chasebank]
+    mode: managed
+    techniques: [click_download, inpage_fetch]
+    hazards: [download_waiter_returns_stale_file, date_range_input_ignored, step_up_reauth]
+    idle_timeout_min: null
+    policy: {attestations: stop, interstitial: stop_and_report, never: [money_movement, settings]}
+    verified_on: "2026-10-15"
+    evidence: fetch_recipes.yaml chase
+
+  - site: bofa
+    aliases: [bofa, boa, bankofamerica]
+    mode: managed
+    techniques: [inpage_fetch, url_replay, click_download]
+    hazards: [popup_viewer, statement_cards_missing_from_accessibility_tree, short_idle_timeout, csv_date_picker_rejects_typed_dates]
+    idle_timeout_min: 10
+    policy: {attestations: stop, interstitial: stop_and_report, never: [money_movement, settings]}
+    verified_on: "2026-10-15"
+    evidence: fetch_recipes.yaml bofa
+
+  - site: amex
+    aliases: [amex, americanexpress]
+    mode: managed
+    techniques: [url_replay, click_download, inpage_fetch]
+    hazards: [download_event_timeout, no_tax_form_section]
+    idle_timeout_min: null
+    policy: {attestations: stop, interstitial: stop_and_report, never: [money_movement, settings]}
+    verified_on: "2026-10-15"
+    evidence: fetch_recipes.yaml amex
+
+  - site: citi
+    aliases: [citi, citibank, citicards]
+    mode: managed
+    techniques: [click_download, inpage_fetch, dom_scrape]
+    hazards: [overlay_covers_download_control, date_input_not_fillable, step_up_reauth]
+    idle_timeout_min: null
+    policy: {attestations: stop, interstitial: stop_and_report, never: [money_movement, settings]}
+    verified_on: "2026-10-15"
+    evidence: fetch_recipes.yaml citi
+
+  - site: barclays
+    aliases: [barclays, barclaysus]
+    mode: managed
+    techniques: [click_download, inpage_fetch]
+    hazards: [viewer_popup_without_download_event, no_tax_form_section]
+    idle_timeout_min: null
+    policy: {attestations: stop, interstitial: stop_and_report, never: [money_movement, settings]}
+    verified_on: "2026-10-15"
+    evidence: fetch_recipes.yaml barclays
+
+  - site: apple_card
+    aliases: [applecard, apple]
+    mode: managed
+    techniques: [click_download, inpage_fetch]
+    hazards: [export_filters_on_clearing_date, position_dependent_controls]
+    idle_timeout_min: null
+    policy: {attestations: stop, interstitial: stop_and_report, never: [money_movement, settings]}
+    verified_on: "2026-10-15"
+    evidence: fetch_recipes.yaml apple_card
+
+  - site: paypal
+    aliases: [paypal]
+    mode: relay
+    techniques: [relay_csv_report_center, inpage_fetch, iphone_mirroring_files_icloud]
+    hazards: [managed_browser_blocked, step_up_reauth, blob_download_on_viewer_page]
+    idle_timeout_min: null
+    policy: {attestations: stop, interstitial: stop_and_report, never: [money_movement, settings]}
+    verified_on: "2026-10-15"
+    evidence: fetch_recipes.yaml paypal
+
+  - site: venmo
+    aliases: [venmo]
+    mode: relay
+    techniques: [relay_csv_report_center, url_replay, iphone_mirroring_files_icloud]
+    hazards: [managed_browser_blocked, date_picker_not_clickable, busy_tab_errors]
+    idle_timeout_min: null
+    policy: {attestations: stop, interstitial: stop_and_report, never: [money_movement, settings]}
+    verified_on: "2026-10-15"
+    evidence: fetch_recipes.yaml venmo
+
+  - site: venmo_card
+    aliases: [venmocard]
+    mode: phone_mirror
+    techniques: [iphone_mirroring_files_icloud]
+    hazards: [statements_only_in_phone_app, passcode_or_apple_id_prompt]
+    idle_timeout_min: null
+    policy: {attestations: stop, interstitial: stop_and_report, never: [money_movement, settings]}
+    verified_on: "2026-10-15"
+    evidence: fetch_recipes.yaml venmo_card
+
+  - site: schwab
+    aliases: [schwab, charlesschwab]
+    mode: managed
+    techniques: [click_download, dom_scrape, inpage_fetch]
+    hazards: [default_date_filter_hides_prior_year, zero_size_document_options, step_up_reauth]
+    idle_timeout_min: null
+    policy: {attestations: stop, interstitial: stop_and_report, never: [money_movement, settings]}
+    verified_on: "2026-10-15"
+    evidence: fetch_recipes.yaml schwab
+
+  - site: merrill
+    aliases: [merrill, merrilllynch, merrilledge]
+    mode: managed
+    techniques: [click_download, inpage_fetch]
+    hazards: [step_up_reauth, document_center_date_filter]
+    idle_timeout_min: null
+    policy: {attestations: stop, interstitial: stop_and_report, never: [money_movement, settings]}
+    verified_on: "2026-10-15"
+    evidence: institution matrix
+
+  - site: ibkr
+    aliases: [ibkr, interactivebrokers]
+    mode: managed
+    techniques: [click_download, inpage_fetch]
+    hazards: [two_factor_challenge_each_session, report_generation_delay]
+    idle_timeout_min: null
+    policy: {attestations: stop, interstitial: stop_and_report, never: [money_movement, settings]}
+    verified_on: "2026-10-15"
+    evidence: institution matrix
+
+  - site: stripe
+    aliases: [stripe]
+    mode: api
+    techniques: [url_replay, click_download]
+    hazards: [live_key_expires_periodically, paginated_exports_incomplete_on_first_page]
+    idle_timeout_min: null
+    policy: {attestations: stop, interstitial: stop_and_report, never: [money_movement, settings]}
+    verified_on: "2026-10-15"
+    evidence: fetch_recipes.yaml stripe
+
+  - site: plaid
+    aliases: [plaid]
+    mode: plaid_statements
+    techniques: [url_replay]
+    hazards: [history_window_fixed_at_link, no_tax_forms, login_required_reauth]
+    idle_timeout_min: null
+    policy: {attestations: stop, interstitial: stop_and_report, never: [money_movement, settings]}
+    verified_on: "2026-10-15"
+    evidence: TAX_PREP_WORKFLOW.md what plaid cannot do

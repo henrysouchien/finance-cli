@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "entry_payload.v1.json",
+  "title": "Filing-export entry payload v1",
+  "description": "The single entry contract emitted by `tax filing-export` (03 D5 rule 6, X6). The validated object is the filing-export payload (the `data` object of the export): one `entry_payload[]` list covering Schedule C amounts, tax_documents boxes, carryforwards, payments (only included_in_filing) and elections, plus top-level do_not_enter/human_only/elections/expected_totals and the frozen snapshot sha256. Consumers (04 W14/W15) must not define a parallel `entries[]` shape. Extra top-level sections of the full export (meta, schedule_c, other_forms, blockers, summary) are allowed; `entries` is not.",
+  "type": "object",
+  "required": [
+    "entry_payload",
+    "do_not_enter",
+    "human_only",
+    "elections",
+    "expected_totals",
+    "snapshot"
+  ],
+  "not": {
+    "required": ["entries"]
+  },
+  "properties": {
+    "entry_payload": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/entry"}
+    },
+    "do_not_enter": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1},
+      "uniqueItems": true
+    },
+    "human_only": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1},
+      "uniqueItems": true
+    },
+    "elections": {
+      "description": "entry_keys of the kind=election entries in entry_payload[].",
+      "type": "array",
+      "items": {"type": "string", "minLength": 1},
+      "uniqueItems": true
+    },
+    "expected_totals": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/expected_total"}
+    },
+    "snapshot": {
+      "type": "object",
+      "required": ["sha256"],
+      "properties": {
+        "id": {"type": ["integer", "string", "null"]},
+        "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "entry": {
+      "type": "object",
+      "required": [
+        "entry_key",
+        "kind",
+        "jurisdiction",
+        "precision",
+        "status",
+        "provenance_ids",
+        "do_not_enter"
+      ],
+      "properties": {
+        "entry_key": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+        "kind": {
+          "enum": ["amount", "document_box", "carryforward", "payment", "election", "text"]
+        },
+        "jurisdiction": {"type": "string", "pattern": "^[A-Z]{2}-[A-Z][A-Z0-9-]*$"},
+        "section": {"type": "string", "minLength": 1},
+        "precision": {"enum": ["whole_dollar", "cents", "none"]},
+        "amount_cents": {"type": "integer"},
+        "status": {
+          "enum": ["CONFIRMED", "DERIVED", "INFERENCE", "APPROXIMATION", "OPEN", "PENDING_DOC"]
+        },
+        "provenance_ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"type": "string", "minLength": 1},
+          "uniqueItems": true
+        },
+        "do_not_enter": {"type": "boolean"},
+        "entry_ready": {
+          "description": "True only for entries the entry skill may type. Per 03 D5 rule (2) a ready entry is CONFIRMED|DERIVED, and a ready carryforward never carries evidence_class INF|OPEN (03 D7).",
+          "type": "boolean"
+        },
+        "choice": {"type": ["string", "boolean"], "minLength": 1},
+        "text": {"type": "string", "minLength": 1},
+        "attachment": {"type": "string", "minLength": 1},
+        "statement_rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "label": {"type": "string"},
+              "amount_cents": {"type": "integer"}
+            },
+            "additionalProperties": true
+          }
+        },
+        "item": {
+          "description": "Carryforward item (03 D7 carryforwards.item).",
+          "enum": [
+            "capital_loss_st",
+            "capital_loss_lt",
+            "qbi_loss",
+            "home_office_8829",
+            "nol_federal",
+            "nol_state",
+            "foreign_tax_credit",
+            "form_4952",
+            "passive_loss",
+            "charitable",
+            "amt_credit",
+            "other"
+          ]
+        },
+        "evidence_class": {"enum": ["SRC", "LOCK", "DER", "INF", "OPEN"]},
+        "from_tax_year": {"type": "integer", "minimum": 1900, "maximum": 9999},
+        "payment_kind": {"enum": ["extension", "estimated", "balance_due", "notice", "other"]},
+        "included_in_filing": {
+          "description": "Payments are emitted only when included_in_filing (03 D5 rule 6 / D6).",
+          "type": "boolean"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {"kind": {"enum": ["amount", "document_box", "carryforward", "payment"]}},
+            "required": ["kind"]
+          },
+          "then": {"required": ["amount_cents"]}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "election"}}, "required": ["kind"]},
+          "then": {"required": ["choice"]}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "text"}}, "required": ["kind"]},
+          "then": {"required": ["text"]}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "carryforward"}}, "required": ["kind"]},
+          "then": {"required": ["item", "evidence_class"]}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "payment"}}, "required": ["kind"]},
+          "then": {"required": ["included_in_filing"], "properties": {"included_in_filing": {"const": true}}}
+        },
+        {
+          "if": {"properties": {"entry_ready": {"const": true}}, "required": ["entry_ready"]},
+          "then": {"properties": {"status": {"enum": ["CONFIRMED", "DERIVED"]}}}
+        },
+        {
+          "if": {
+            "properties": {"kind": {"const": "carryforward"}, "entry_ready": {"const": true}},
+            "required": ["kind", "entry_ready"]
+          },
+          "then": {"properties": {"evidence_class": {"enum": ["SRC", "LOCK", "DER"]}}}
+        }
+      ],
+      "additionalProperties": true
+    },
+    "expected_total": {
+      "type": "object",
+      "required": ["entry_key", "amount_cents"],
+      "properties": {
+        "entry_key": {"type": "string", "minLength": 1},
+        "label": {"type": "string"},
+        "jurisdiction": {"type": "string", "pattern": "^[A-Z]{2}-[A-Z][A-Z0-9-]*$"},
+        "precision": {"enum": ["whole_dollar", "cents", "none"]},
+        "amount_cents": {"type": "integer"}
+      },
+      "additionalProperties": true
+    }
+  }
+}

@@ -1,0 +1,138 @@
+# Canonical stage list for the tax self-prep workflow (TAXPREP_E2E 00-OVERVIEW C23/C31).
+#
+# This file is the single source for the ordered stage keys. The orchestrator skill
+# (`docs/skills/TAX_PREP_ASSIST_SKILL.md`) mirrors it as Phase 0-9 headings, and
+# `finance_cli/tests/test_tax_skill_structure.py` asserts the two stay equal.
+#
+# Stage *state* is not stored here and there is no finance job-state table: it is
+# projected by `agent job *` from the library TaskRegistry journal (05 H19).
+#
+# `gates[]` reference gate ids in `finance_cli/data/tax/human_gates.yaml`; `commands[]`
+# are finance_cli argv prefixes (no program name) that must resolve in the parser tree.
+version: 1
+workflow: tax_prep
+stages:
+  - key: preflight
+    phase_number: 0
+    title: Preflight
+    gates: []
+    commands:
+      - setup check --profile tax --probe
+      - tax prep status
+      - tax gates show
+      - db verify-backup
+
+  - key: intake
+    phase_number: 1
+    title: Intake and manifest
+    gates: []
+    commands:
+      - tax intake next
+      - tax intake answer
+      - tax profile list
+      - tax prior-year show
+      - tax sources list
+
+  - key: acquire
+    phase_number: 2
+    title: Acquire documents
+    gates:
+      - account_login_mfa
+    commands:
+      - tax connect
+      - tax hostility list
+      - tax driver-brief
+      - tax fetch
+      - tax sources status
+      - tax sources mark
+      - agent job list
+      - agent artifact put
+      - ingest manifest scan
+
+  - key: ingest_reconcile
+    phase_number: 3
+    title: Ingest and reconcile
+    gates:
+      - ledger_mutation_approval
+    commands:
+      - db backup
+      - db verify-backup
+      - ingest manifest verify
+      - ingest tieout
+      - plaid coverage
+      - stripe tax-summary
+      - tax doc import
+      - tax doc reconcile
+      - tax payments suggest
+      - tax payments verify
+      - tax readiness
+
+  - key: rulings
+    phase_number: 4
+    title: Rulings
+    gates:
+      - elections
+    commands:
+      - rulings propose
+      - rulings preview
+      - rulings confirm
+      - rulings apply
+      - tax adjustments propose
+      - tax adjustments approve
+      - tax carryforwards list
+      - tax home-office compare
+
+  - key: freeze
+    phase_number: 5
+    title: Freeze snapshot
+    gates: []
+    commands:
+      - tax readiness
+      - tax filing-export --freeze
+      - tax filing-export --verify
+
+  - key: entry
+    phase_number: 6
+    title: Return entry
+    gates:
+      - identity_block
+      - attestations
+    commands:
+      - tax gates show --phase entry
+      - tax entry verify
+
+  - key: review_handoff
+    phase_number: 7
+    title: Review and handoff
+    gates: []
+    commands:
+      - tax review plan
+      - tax review submit
+      - tax review item-add
+      - tax review disposition
+      - tax presend-packet
+      - tax gate
+      - tax handoff
+
+  - key: human_send
+    phase_number: 8
+    title: Human payment and Send
+    gates:
+      - payment_and_upsells
+      - consent_prior_year_agi_signature
+      - send_click
+    commands:
+      - tax deadline
+      - tax gate
+      - tax gate-event record
+
+  - key: closeout
+    phase_number: 9
+    title: Closeout
+    gates:
+      - post_filing_confirmations
+    commands:
+      - tax closeout manifest
+      - tax closeout record-filing
+      - tax closeout checklist
+      - tax closeout finalize

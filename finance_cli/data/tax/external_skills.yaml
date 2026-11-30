@@ -1,0 +1,16 @@
+# External agent skills required by `finance_cli setup check --profile tax`.
+# Probed on disk only (SKILL.md frontmatter); memory notes are never evidence.
+# `~` expands to the home directory; other relative paths resolve against the
+# repo root and the current working directory.
+skills:
+  - id: tax-return-preparation-and-advice-generic
+    name: tax-return-preparation-and-advice-generic
+    min_version: "0.1.0"
+    required: true
+    probe_paths:
+      - "~/.claude/skills/tax-return-preparation-and-advice-generic/SKILL.md"
+      - "~/.agents/skills/tax-return-preparation-and-advice-generic/SKILL.md"
+      - ".agents/skills/tax-return-preparation-and-advice-generic/SKILL.md"
+      - ".claude/skills/tax-return-preparation-and-advice-generic/SKILL.md"
+    install_cmd: "jsm install tax-return-preparation-and-advice-generic"
+    login_prerequisite: "jsm login"

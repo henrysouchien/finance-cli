@@ -1,0 +1,2 @@
+-- Implemented in finance_cli.db so synced transactions triggers can be
+-- recreated from the live table schema after adding inactive_reason.

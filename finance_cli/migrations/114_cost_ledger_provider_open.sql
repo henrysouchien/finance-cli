@@ -1,0 +1,10 @@
+-- Implemented in finance_cli.cost_tracking.apply_migration_114 (called from
+-- finance_cli.db). SQLite cannot alter a CHECK constraint in place, so the
+-- special applier rebuilds cost_ledger with
+--   provider TEXT NOT NULL CHECK (length(trim(provider)) > 0)
+-- replacing the closed CHECK (provider IN ('claude', 'openai', 'plaid')).
+-- The rebuild preserves every row (ordered by id), the sqlite_sequence value,
+-- the four cost_ledger indexes, and the _sync_changelog triggers (regenerated
+-- from the live schema; dropped first so the copy emits no changelog entries).
+-- Provider normalization (known providers vs unknown:<name>) lives in
+-- finance_cli.cost_tracking.normalize_cost_provider, not in the schema.

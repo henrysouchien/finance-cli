@@ -1,0 +1,97 @@
+{
+  "entry_payload": [
+    {
+      "entry_key": "schedule_c.line_1",
+      "kind": "amount",
+      "jurisdiction": "US-FED",
+      "section": "Schedule C",
+      "precision": "whole_dollar",
+      "amount_cents": 12500000,
+      "status": "CONFIRMED",
+      "provenance_ids": ["row_1001", "row_1002"],
+      "do_not_enter": false,
+      "entry_ready": true
+    },
+    {
+      "entry_key": "doc.1099-DIV.doc_42.box_1a",
+      "kind": "document_box",
+      "jurisdiction": "US-FED",
+      "section": "1099-DIV",
+      "precision": "cents",
+      "amount_cents": 123456,
+      "status": "CONFIRMED",
+      "provenance_ids": ["doc_42"],
+      "do_not_enter": false,
+      "entry_ready": true
+    },
+    {
+      "entry_key": "carryforward.capital_loss_lt",
+      "kind": "carryforward",
+      "jurisdiction": "US-FED",
+      "section": "Schedule D",
+      "precision": "whole_dollar",
+      "amount_cents": 350000,
+      "status": "DERIVED",
+      "provenance_ids": ["cf_7"],
+      "do_not_enter": false,
+      "entry_ready": true,
+      "item": "capital_loss_lt",
+      "evidence_class": "SRC",
+      "from_tax_year": 2024
+    },
+    {
+      "entry_key": "payment.us_fed.extension",
+      "kind": "payment",
+      "jurisdiction": "US-FED",
+      "section": "Extension and Other Tax Payments",
+      "precision": "whole_dollar",
+      "amount_cents": 500000,
+      "status": "CONFIRMED",
+      "provenance_ids": ["pay_1"],
+      "do_not_enter": false,
+      "entry_ready": true,
+      "payment_kind": "extension",
+      "included_in_filing": true
+    },
+    {
+      "entry_key": "election.de_minimis_safe_harbor",
+      "kind": "election",
+      "jurisdiction": "US-FED",
+      "section": "Elections",
+      "precision": "none",
+      "status": "CONFIRMED",
+      "provenance_ids": ["fact:elections.de_minimis_safe_harbor"],
+      "do_not_enter": false,
+      "entry_ready": true,
+      "choice": "elect"
+    },
+    {
+      "entry_key": "schedule_c.other_expenses.explanation",
+      "kind": "text",
+      "jurisdiction": "US-FED",
+      "section": "Schedule C",
+      "precision": "none",
+      "status": "CONFIRMED",
+      "provenance_ids": ["row_1010"],
+      "do_not_enter": false,
+      "entry_ready": true,
+      "text": "Software subscriptions for consulting work"
+    }
+  ],
+  "do_not_enter": ["se_tax", "nol_as_deduction"],
+  "human_only": ["identity", "send"],
+  "elections": ["election.de_minimis_safe_harbor"],
+  "expected_totals": [
+    {
+      "entry_key": "schedule_c.line_1",
+      "label": "Schedule C gross receipts",
+      "jurisdiction": "US-FED",
+      "precision": "whole_dollar",
+      "amount_cents": 12500000
+    }
+  ],
+  "snapshot": {
+    "id": null,
+    "sha256": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  }
+}

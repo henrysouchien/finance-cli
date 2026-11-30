@@ -1,0 +1,7 @@
+id,type,source,amount,fee,net,currency,created,available_on,description
+txn_synth_valid,charge,ch_synth_valid,10.00,0.00,10.00,usd,2026-02-01 12:00:00,2026-02-03,Synthetic malformed
+,charge,ch_synth_missing_id,10.00,0.60,9.40,usd,2026-02-01 12:00:00,2026-02-03,Synthetic malformed
+txn_synth_bad_date,charge,ch_synth_bad_date,10.00,0.60,9.40,usd,2026-13-01 12:00:00,2026-02-03,Synthetic malformed
+txn_synth_bad_amount,charge,ch_synth_bad_amount,abc,0.60,9.40,usd,2026-02-01 12:00:00,2026-02-03,Synthetic malformed
+txn_synth_bad_fee,charge,ch_synth_bad_fee,10.00,n/a,9.40,usd,2026-02-01 12:00:00,2026-02-03,Synthetic malformed
+txn_synth_bad_net,charge,ch_synth_bad_net,10.00,0.60,abc,usd,2026-02-01 12:00:00,2026-02-03,Synthetic malformed

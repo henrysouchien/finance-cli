@@ -1,0 +1,10 @@
+Account Statement - (@syntheticuser)
+,,,,,,,,,,,,,,,,
+Account Activity,,,,,,,,,,,,,,,,
+,ID,Datetime,Type,Status,Note,From,To,Amount (total),Amount (tip),Amount (tax),Amount (fee),Tax Rate,Tax Exempt,Funding Source,Destination,Beginning Balance,Ending Balance
+,SYNTHV001,2026-01-05 12:00:00,Payment,Complete,Lunch example,Synthetic Sender,Synthetic Recipient,- $25.00,,,,,,Venmo balance,,$100.00,$75.00
+,SYNTHV002,2026-01-06 13:00:00,Charge,Complete,Design work example,Synthetic Client,Synthetic Recipient,+ $50.00,,,,,,Venmo balance,,$75.00,$125.00
+,SYNTHV003,2026-01-07 14:00:00,Standard Transfer,Complete,Transfer to bank,Synthetic Recipient,Synthetic Bank,- $75.00,,,,,,,Synthetic Bank ****4321,$125.00,$50.00
+,SYNTHV004,2026-01-08 15:00:00,Payment,Complete,Groceries example,Synthetic Sender,Synthetic Store,- $40.00,,,,,,Synthetic Bank ****4321,,$50.00,$50.00
+,,,,,,,,,,,,,,,,
+Disclaimer,Synthetic footer text,,,,,,,,,,,,,,,

@@ -1,0 +1,35 @@
+# Packaged default label pack for printed statement summary figures.
+# Matching is case-insensitive and whitespace-tolerant. Earlier labels win.
+# Per-user additions live in the DB-resident `settings` key `statement_summary_labels`.
+opening:
+  - beginning balance
+  - previous balance
+  - opening balance
+  - balance forward
+  - starting balance
+  - prior balance
+closing:
+  - ending balance
+  - new balance
+  - statement balance
+  - closing balance
+  - current balance
+credits:
+  - total credits
+  - deposits and other additions
+  - total deposits
+  - payments and credits
+  - payments, credits and adjustments
+  - deposits & additions
+  - credits and deposits
+  - total additions
+debits:
+  - total debits
+  - withdrawals and other subtractions
+  - total withdrawals
+  - purchases and adjustments
+  - total charges
+  - checks and withdrawals
+  - debits and withdrawals
+  - total subtractions
+  - purchases

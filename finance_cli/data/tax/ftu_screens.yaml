@@ -1,0 +1,411 @@
+# FreeTaxUSA entry recipe data (04 W-D / W14), consumed by skill `tax_entry_freetaxusa`.
+#
+# The worker (omp `browser`) drives a page-title state machine. State key is
+# `tab.title()` with `title_prefix` stripped. Handler contract per state:
+#   expect(title) -> observe -> fill/select (idempotent: read current value first)
+#   -> save/continue -> wait title change -> readback -> screenshot -> append to
+#   the entry_readback v1 log.
+# Unexpected title: screenshot + log + ONE recovery (re-observe, Previous/Continue
+# chain); a second miss means STOP and report. Never improvise on a `human_only`
+# title, and never go past a `checkout_stop_titles` title.
+#
+# `entry_keys` are glob patterns over `entry_payload[].entry_key` and `kinds` are
+# values of `entry_payload[].kind` in entry_payload.v1.json (the single entry
+# schema owned by 03 T11; this file never defines a parallel entries[] shape).
+#
+# Recorded from the TY2025 session titles; `verified_on` stays null until a live
+# run re-verifies a row (Principle P3). No customer-specific merchant names here.
+schema_version: 1
+recorded_on: "2026-10-16"
+verified_on: null
+title_prefix: "FreeTaxUSA® -- "
+entry_key_kinds: [amount, document_box, carryforward, payment, election, text]
+
+human_only_titles:
+  - "Personal Information Summary"
+  - "Your Dependents and Qualifying Children"
+  - "Filing Status"
+  - "Order Summary / Method of Payment"
+  - "Order Payment"
+  - "Prior Year AGI"
+
+# Hard stop (gate `payment_and_upsells`): the worker never enters, observes past, or
+# clicks Continue on these titles; control returns to the human.
+checkout_stop_titles:
+  - "Order Summary / Method of Payment"
+  - "Order Payment"
+
+screens:
+  - section: "Income"
+    handler_notes: "Box-by-box entry from entry_payload; summary-statement PDF via uploadFile; capture each summary page text."
+    titles:
+      - title: "Your Income"
+        kinds: [document_box]
+        entry_keys: ["doc.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Your Investment and Savings Accounts"
+        kinds: [document_box]
+        entry_keys: ["doc.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Interest Income (Form 1099-INT)"
+        kinds: [document_box, text]
+        entry_keys: ["doc.1099-INT.*", "doc.1099_INT.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Dividend Income (Form 1099-DIV)"
+        kinds: [document_box, text]
+        entry_keys: ["doc.1099-DIV.*", "doc.1099_DIV.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Stock or Investment Sale Information"
+        kinds: [document_box]
+        entry_keys: ["doc.1099-B.*", "doc.1099_B.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Wash Sale Information"
+        kinds: [document_box]
+        entry_keys: ["doc.1099-B.*", "doc.1099_B.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Attach Summary Statement"
+        kinds: [document_box]
+        entry_keys: ["doc.*"]
+        human_only: false
+        capture: true
+        verified_on: null
+      - title: "Capital Loss Carryovers from Last Year"
+        kinds: [carryforward]
+        entry_keys: ["carryforward.capital_loss_st.*", "carryforward.capital_loss_lt.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Section 1256 Contracts Marked to Market"
+        kinds: [document_box]
+        entry_keys: ["doc.1099-B.*", "doc.1099_B.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Form 1099-MISC Income"
+        kinds: [document_box]
+        entry_keys: ["doc.1099-MISC.*", "doc.1099_MISC.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+
+  - section: "Schedule C"
+    handler_notes: "NAICS list must be expanded before selecting; 'other expenses' rows need Add Another Expense first (quirk 2)."
+    titles:
+      - title: "Your Business Income (Schedule C)"
+        kinds: [amount]
+        entry_keys: ["schedule_c.line_1", "schedule_c.line_2", "schedule_c.line_4", "schedule_c.line_6"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Basic Business Information"
+        kinds: [text, election]
+        entry_keys: ["election.schedule_c.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Other Income and Returns Expense"
+        kinds: [amount]
+        entry_keys: ["schedule_c.line_2", "schedule_c.line_6"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Business Expenses"
+        kinds: [amount]
+        entry_keys: ["schedule_c.line_8", "schedule_c.line_9", "schedule_c.line_10", "schedule_c.line_11", "schedule_c.line_12", "schedule_c.line_13", "schedule_c.line_14", "schedule_c.line_15", "schedule_c.line_16*", "schedule_c.line_17", "schedule_c.line_18", "schedule_c.line_19", "schedule_c.line_20*", "schedule_c.line_21", "schedule_c.line_22", "schedule_c.line_23", "schedule_c.line_24*", "schedule_c.line_25", "schedule_c.line_26", "schedule_c.line_27*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Your Home Office Info"
+        kinds: [amount, election]
+        entry_keys: ["schedule_c.line_30", "election.home_office.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Qualified Business Income"
+        kinds: [election, amount]
+        entry_keys: ["election.qbi.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Self-Employed Health Care Insurance"
+        kinds: [amount]
+        entry_keys: ["adjustment.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Long-Term Care Insurance"
+        kinds: [amount]
+        entry_keys: ["adjustment.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+
+  - section: "Other income / elections"
+    handler_notes: "NOL screen is a current-year deduction, not a tracker (quirk 1): never type nol_carryforward / nol_as_deduction. Attestations are human gates."
+    titles:
+      - title: "Other Sources of Income"
+        kinds: [amount, text]
+        entry_keys: ["adjustment.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Net Operating Loss Carryforward Information"
+        kinds: [carryforward]
+        entry_keys: ["carryforward.nol_federal.*", "carryforward.nol_state.*"]
+        do_not_enter_keys: ["nol_carryforward", "nol_as_deduction"]
+        human_only: false
+        capture: true
+        verified_on: null
+      - title: "Cryptocurrency"
+        kinds: [election]
+        entry_keys: ["election.crypto.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Foreign Accounts and Trusts"
+        kinds: [election]
+        entry_keys: ["election.foreign_accounts.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Qualified Business Income Deduction Carryforward"
+        kinds: [carryforward]
+        entry_keys: ["carryforward.qbi_loss.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+
+  - section: "Deductions/credits"
+    handler_notes: "Answer from payload `choice` entries only; never decide an eligibility question from memory."
+    titles:
+      - title: "Standard or Itemized Deductions"
+        kinds: [election]
+        entry_keys: ["election.standard_or_itemized*", "election.deduction.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "IRA Contribution Amounts"
+        kinds: [amount]
+        entry_keys: ["adjustment.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Foreign Tax Credit or Foreign Tax Deduction"
+        kinds: [election, carryforward]
+        entry_keys: ["election.foreign_tax.*", "carryforward.foreign_tax_credit.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Earned Income Credit Questions"
+        kinds: [election]
+        entry_keys: ["election.eic.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "Retirement Savings Credit"
+        kinds: [election]
+        entry_keys: ["election.savers_credit.*"]
+        human_only: false
+        capture: false
+        verified_on: null
+
+  - section: "Payments"
+    handler_notes: "Quirk 8: a pre-populated extension payment appears before any fill. Payment rows only from tax_payments with designation_verified=1 and included_in_filing=1."
+    titles:
+      - title: "Extension and Other Tax Payments"
+        kinds: [payment]
+        entry_keys: ["payment.*"]
+        human_only: false
+        capture: true
+        verified_on: null
+      - title: "New York Payments"
+        kinds: [payment]
+        entry_keys: ["payment.*"]
+        human_only: false
+        capture: true
+        verified_on: null
+
+  - section: "Summaries"
+    handler_notes: "Capture only: screenshot + tab.text() every time; values feed the expected_totals check in `tax entry verify`."
+    titles:
+      - title: "Federal Tax Summary"
+        kinds: []
+        entry_keys: []
+        human_only: false
+        capture: true
+        verified_on: null
+      - title: "Your 2025 Income Summary"
+        kinds: []
+        entry_keys: []
+        human_only: false
+        capture: true
+        verified_on: null
+      - title: "Deductions Summary"
+        kinds: []
+        entry_keys: []
+        human_only: false
+        capture: true
+        verified_on: null
+      - title: "New York Tax Summary"
+        kinds: []
+        entry_keys: []
+        human_only: false
+        capture: true
+        verified_on: null
+
+  - section: "State (NY)"
+    handler_notes: "Eligibility questions are answered from payload `choice` entries."
+    titles:
+      - title: "Full-Year Resident"
+        kinds: [election]
+        entry_keys: ["election.ny.residency*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "New York City Resident"
+        kinds: [election]
+        entry_keys: ["election.ny.nyc*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "New York Standard or Itemized Deductions"
+        kinds: [election]
+        entry_keys: ["election.ny.deduction*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "New York Credits"
+        kinds: [election, amount]
+        entry_keys: ["election.ny.credit*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "New York Real Property Tax Credit"
+        kinds: [election, amount]
+        entry_keys: ["election.ny.real_property*"]
+        human_only: false
+        capture: false
+        verified_on: null
+      - title: "New York Miscellaneous Topics"
+        kinds: [election]
+        entry_keys: ["election.ny.misc*"]
+        human_only: false
+        capture: false
+        verified_on: null
+
+  - section: "Checkout/post"
+    handler_notes: "Upsells are declined (gate `payment_and_upsells`). The worker stops before Order Summary / Method of Payment; the status page text is captured as a gate event."
+    titles:
+      - title: "Check for Documents"
+        kinds: []
+        entry_keys: []
+        human_only: false
+        capture: true
+        verified_on: null
+      - title: "Refund Maximizer"
+        kinds: []
+        entry_keys: []
+        human_only: false
+        capture: true
+        verified_on: null
+      - title: "Order Products"
+        kinds: []
+        entry_keys: []
+        human_only: false
+        capture: true
+        verified_on: null
+      - title: "Order Summary / Method of Payment"
+        kinds: []
+        entry_keys: []
+        human_only: true
+        stop: true
+        capture: false
+        verified_on: null
+      - title: "Order Payment"
+        kinds: []
+        entry_keys: []
+        human_only: true
+        stop: true
+        capture: false
+        verified_on: null
+      - title: "Prior Year AGI"
+        kinds: []
+        entry_keys: []
+        human_only: true
+        capture: false
+        verified_on: null
+      - title: "View Return Status and Print Your Copy"
+        kinds: []
+        entry_keys: []
+        human_only: false
+        capture: true
+        verified_on: null
+
+  - section: "Personal (human only)"
+    handler_notes: "Identity and household sections stay with the human; the worker only reads the title to know where it is."
+    titles:
+      - title: "Personal Information Summary"
+        kinds: []
+        entry_keys: []
+        human_only: true
+        capture: false
+        verified_on: null
+      - title: "Your Dependents and Qualifying Children"
+        kinds: []
+        entry_keys: []
+        human_only: true
+        capture: false
+        verified_on: null
+      - title: "Filing Status"
+        kinds: []
+        entry_keys: []
+        human_only: true
+        capture: false
+        verified_on: null
+
+quirks:
+  - id: 1
+    symptom: "The Net Operating Loss Carryforward Information screen is a current-year deduction, not a carryover tracker; typing a prior-year NOL there drives AGI negative."
+    rule: "Payload do_not_enter carries `nol_carryforward` (and `nol_as_deduction`): never type on this screen; after the screen, confirm AGI did not go negative; `tax entry verify` reports any entry as a do_not_enter violation."
+  - id: 2
+    symptom: "The 'other expenses' description/amount inputs on Business Expenses are hidden templates until a row exists."
+    rule: "Click Add Another Expense, re-read the row count, then fill; never fill the hidden template row, and re-read to prove each expense group exists exactly once."
+  - id: 3
+    symptom: "Explanation/description fields reject parentheses."
+    rule: "Sanitize ( and ) out of every typed explanation before filling; compare text readbacks after the same sanitization."
+  - id: 4
+    symptom: "Currency fields accept whole dollars only."
+    rule: "Payload entries carry precision `whole_dollar`; compare after rounding amount_cents half-up to dollars with a tolerance of 0 dollars."
+  - id: 5
+    symptom: "The sidebar locks while fields are unsaved and after checkout begins."
+    rule: "Navigate only with Save/Continue/Previous; never use the sidebar after checkout."
+  - id: 6
+    symptom: "Modal/fancybox overlays and zero-size or off-viewport controls intercept clicks."
+    rule: "Dismiss the overlay first; else click via evaluate; else clickAt coordinates; screenshot after any fallback."
+  - id: 7
+    symptom: "Element ids are invalidated by every navigation."
+    rule: "Re-observe after each page change and act in the same cell; never reuse an id across navigations."
+  - id: 8
+    symptom: "A pre-populated extension payment (and NY bill-payment credit) appears before any fill."
+    rule: "Read it back and compare to tax_payments (designation_verified=1, included_in_filing=1); if unverified, clear it and open a tax_review_items blocker; never keep a payment from memory."
+  - id: 9
+    symptom: "The session times out after about 30 minutes."
+    rule: "Save each page as you go; after the user re-logs in, re-acquire the tab by name and never rename tabs."
+  - id: 10
+    symptom: "Checkboxes are unreadable in PDF/page text."
+    rule: "Read state with isChecked and take a screenshot; record the boolean in the readback."
+  - id: 11
+    symptom: "The landing-page 'Filed online with another service' checkbox is pre-checked by the prior-year import."
+    rule: "Log it in the readback and do not change it."

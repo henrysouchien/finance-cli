@@ -1,0 +1,121 @@
+# Human gates (W16): agent stop points for tax prep. Shipped defaults only; per-user
+# overrides live in the DB table `tax_policy_overrides` (`tax gates set`), never in this file.
+#
+# actor:   human         = the agent must not perform the step
+#          human_confirm = the agent proposes, the human approves
+# locked:  true => `actor`, `blocks` and `locked` can never be overridden per user.
+# evidence: none|chat_ack|page_state|artifact|plan_hash
+# needs_proof: true => the agent must show evidence (transcript, agency record) before asking the human to attest.
+# default: a proposed answer the agent may suggest, never submit (null = none).
+#
+# `docs/tax/TAX_PREP_WORKFLOW.md` "Human Gates" must equal this table on
+# id, category, phase, actor, blocks and locked (test_tax_prep_guide_docs.py).
+version: 1
+gates:
+  - id: account_login_mfa
+    category: credential
+    phase: acquire
+    actor: human
+    agent_may: [navigate_to_login_page, detect_logged_out_state, report_auth_blocked]
+    agent_must_not: [type_credentials, request_credentials, read_one_time_codes, answer_security_questions, retry_login]
+    needs_proof: false
+    default: null
+    evidence: page_state
+    blocks: [acquire_complete]
+    locked: true
+
+  - id: identity_block
+    category: identity
+    phase: entry
+    actor: human
+    agent_may: [navigate_to_page, read_nonidentity_pages]
+    agent_must_not: [read_screens, type_values]
+    needs_proof: false
+    default: null
+    evidence: page_state
+    blocks: [entry_complete]
+    locked: true
+
+  - id: attestations
+    category: attestation
+    phase: entry
+    actor: human
+    agent_may: [present_evidence, navigate_to_attestation_page, propose_answer]
+    agent_must_not: [tick_attestation, sign_attestation, answer_attestation]
+    needs_proof: true
+    default: null
+    evidence: chat_ack
+    blocks: [entry_complete]
+    locked: true
+
+  - id: ledger_mutation_approval
+    category: ledger_mutation
+    phase: ledger
+    actor: human_confirm
+    agent_may: [run_preview, show_plan_hash, request_vote]
+    agent_must_not: [commit_without_vote, commit_with_stale_plan_hash]
+    needs_proof: false
+    default: null
+    evidence: plan_hash
+    blocks: [ledger_commit]
+    locked: true
+
+  - id: elections
+    category: election
+    phase: rulings
+    actor: human_confirm
+    agent_may: [present_options_with_dollar_impact, propose_election]
+    agent_must_not: [decide_election, freeze_without_confirmation]
+    needs_proof: false
+    default: null
+    evidence: chat_ack
+    blocks: [freeze]
+    locked: true
+
+  - id: payment_and_upsells
+    category: payment
+    phase: send
+    actor: human
+    agent_may: [navigate_to_checkout_page, report_order_summary]
+    agent_must_not: [enter_payment_details, accept_upsell, submit_payment]
+    needs_proof: false
+    default: decline_upsells
+    evidence: page_state
+    blocks: [send_click]
+    locked: true
+
+  - id: consent_prior_year_agi_signature
+    category: consent
+    phase: send
+    actor: human
+    agent_may: [navigate_to_consent_page, report_required_fields]
+    agent_must_not: [enter_prior_year_agi, sign_return, grant_consent]
+    needs_proof: false
+    default: null
+    evidence: page_state
+    blocks: [send_click]
+    locked: true
+
+  - id: send_click
+    category: send
+    phase: send
+    actor: human
+    agent_may: [issue_handoff_summary, navigate_to_final_review_page]
+    agent_must_not: [click_send, submit_return, transmit_return]
+    needs_proof: false
+    default: null
+    evidence: page_state
+    blocks: [filed]
+    locked: true
+
+  - id: post_filing_confirmations
+    category: send
+    phase: closeout
+    actor: human_confirm
+    agent_may: [propose_gate_event, attach_confirmation_artifact]
+    agent_must_not: [record_submission_without_confirmation, back_date_gate_event]
+    needs_proof: true
+    default: null
+    evidence: artifact
+    blocks: [closeout_complete]
+    locked: true

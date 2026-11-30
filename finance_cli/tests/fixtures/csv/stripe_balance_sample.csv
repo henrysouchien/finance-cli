@@ -1,0 +1,5 @@
+id,Type,Source,Amount,Fee,Net,Currency,Created (UTC),Available On (UTC),Description,Customer Facing Amount,Customer Facing Currency,Transfer,Transfer Date (UTC)
+txn_synth_charge,charge,ch_synth001,100.00,3.20,96.80,usd,2026-01-05 12:30:00,2026-01-07,Synthetic sale,100.00,usd,,
+txn_synth_payment,payment,py_synth002,25.00,1.00,24.00,usd,2026-01-06 09:00:00,2026-01-08,,25.00,usd,,
+txn_synth_refund,refund,re_synth003,-20.00,0.50,-20.50,usd,2026-01-07 10:00:00,2026-01-09,Synthetic refund,-20.00,usd,,
+txn_synth_payout,payout,po_synth004,-100.30,0.00,-100.30,usd,2026-01-08 11:00:00,2026-01-10,Synthetic payout,,,,

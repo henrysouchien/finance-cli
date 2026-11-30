@@ -1,0 +1,55 @@
+# Packaged defaults for finance_cli/transfer_pairs.py.
+#
+# Descriptor hints and lag windows live here (defaults only). Per-user
+# additions live in the DB-resident `settings` keys `transfers.patterns`
+# (`finance_cli txn transfers pattern add`) and `transfers.config`; both are
+# written through preview/--commit/--reason and recorded in ledger_batches.
+#
+# `patterns` entries are case-insensitive substrings matched against the
+# whitespace-normalised transaction description.
+
+# Days between the two legs of one movement (|date_b - date_a| <= lag).
+lag_days: 5
+
+# Optional per-kind overrides of `lag_days` (kind -> days); empty by default so
+# `lag_days` (and the user's `transfers.config`) governs every kind.
+kind_lag_days: {}
+
+patterns:
+  own_account:
+    - online transfer
+    - internal transfer
+    - transfer to savings
+    - transfer from savings
+    - transfer to checking
+    - transfer from checking
+    - transfer to share
+    - transfer from share
+    - external transfer
+    - xfer to
+    - xfer from
+    - funds transfer
+    - sweep
+  card_payment:
+    - payment thank you
+    - autopay payment
+    - credit card payment
+    - card payment
+    - payment to card
+    - epayment
+  processor_payout:
+    - stripe transfer
+    - stripe payout
+    - square transfer
+    - square deposit
+    - paypal transfer
+    - shopify payout
+    - payout
+  wallet_funding:
+    - venmo cashout
+    - venmo transfer
+    - cash app transfer
+    - paypal instant transfer
+    - zelle transfer
+    - add funds
+    - wallet funding

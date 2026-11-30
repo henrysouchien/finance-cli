@@ -1,0 +1,231 @@
+# Per-institution fetch recipes (X4). Generic acquisition data only: no customer
+# identifiers, no account suffixes, no balances. File names use placeholders
+# ({institution_slug}, {last4}, {year}, {month}) that the driver fills at run time.
+#
+# Enums: `mode` is the shared access-mode enum (finance_cli.tax_constants.ACCESS_MODES);
+# `technique` and `fallback_techniques` come from `techniques` below; `deliverables[].kind`
+# is one of stmt|activity|1099|annual. `login_probe.selector` matches a sign-out
+# affordance that exists only while logged in. `aliases` are lowercase alphanumeric
+# institution-name keys (casefolded, punctuation and spaces removed) that resolve a
+# tax_sources.institution_name to the recipe slug.
+schema_version: 1
+
+techniques:
+  - click_download
+  - inpage_fetch
+  - url_replay
+  - dom_scrape
+  - relay_csv_report_center
+  - iphone_mirroring_files_icloud
+
+recipes:
+  chase:
+    aliases: [chase, jpmorganchase, chasebank]
+    mode: managed
+    technique: click_download
+    fallback_techniques: [inpage_fetch]
+    deliverables:
+      - {name_pattern: "{institution_slug}_{last4}_stmt_{year}_{month}.pdf", required: true, kind: stmt}
+      - {name_pattern: "{institution_slug}_{last4}_activity_{year}.csv", required: false, kind: activity}
+      - {name_pattern: "{institution_slug}_{last4}_1099_{year}.pdf", required: false, kind: "1099"}
+    login_probe:
+      url: https://secure.chase.com/web/auth/dashboard
+      selector: "a[href*='logoff' i], a[href*='signout' i], button[aria-label*='sign out' i]"
+    steps:
+      - Open the statements page for the account in the owned tab and set the statement list to the tax year.
+      - Use the per-statement save-as-PDF control, then wait for the download with a timeout of at most 25000 ms.
+      - A date-range input may be ignored and return a longer range; filter the result to the tax year yourself.
+      - A download waiter can return the previous file with the same name; confirm the new file's size and first bytes before counting it.
+      - Re-login in a fresh tab only after the human signs in again; report auth_blocked rather than logging in.
+    reference_doc: null
+    verified_on: "2026-10-15"
+
+  bofa:
+    aliases: [bofa, boa, bankofamerica]
+    mode: managed
+    technique: inpage_fetch
+    fallback_techniques: [url_replay, click_download]
+    deliverables:
+      - {name_pattern: "{institution_slug}_{last4}_stmt_{year}_{month}.pdf", required: true, kind: stmt}
+      - {name_pattern: "{institution_slug}_{last4}_1099_{year}.pdf", required: false, kind: "1099"}
+    login_probe:
+      url: https://secure.bankofamerica.com/myaccounts/
+      selector: "a[href*='signoff' i], a[href*='logout' i], button[aria-label*='sign out' i]"
+    steps:
+      - Open each statement in the owned tab; the viewer opens in a popup window and the accessibility tree does not list the statement cards, so read the anchors from the DOM.
+      - Capture the popup URL (the window-open target) and fetch it in page with credentials included, then base64 the bytes and write the file.
+      - Sessions expire after about ten idle minutes; work account by account without pauses and report auth_blocked on expiry.
+      - A CSV date picker may reject typed dates; use the picker or download the full range and filter.
+    reference_doc: null
+    verified_on: "2026-10-15"
+
+  amex:
+    aliases: [amex, americanexpress]
+    mode: managed
+    technique: url_replay
+    fallback_techniques: [click_download, inpage_fetch]
+    deliverables:
+      - {name_pattern: "{institution_slug}_{last4}_activity_{year}.csv", required: true, kind: activity}
+      - {name_pattern: "{institution_slug}_{last4}_stmt_{year}_{month}.pdf", required: false, kind: stmt}
+    login_probe:
+      url: https://global.americanexpress.com/dashboard
+      selector: "a[href*='logout' i], button[aria-label*='log out' i]"
+    steps:
+      - Start the activity export once in the owned tab for the full tax year and capture the export request URL.
+      - The download event may time out; replay the captured export URL with an in-page fetch with credentials included and write the bytes.
+      - Verify the export is text with a header row, not an HTML page, and record the row count in the manifest.
+      - The site has no tax-form section; record NONE for tax forms with the portal-availability caveat.
+    reference_doc: null
+    verified_on: "2026-10-15"
+
+  citi:
+    aliases: [citi, citibank, citicards]
+    mode: managed
+    technique: click_download
+    fallback_techniques: [inpage_fetch, dom_scrape]
+    deliverables:
+      - {name_pattern: "{institution_slug}_{last4}_stmt_{year}_{month}.pdf", required: true, kind: stmt}
+      - {name_pattern: "{institution_slug}_{last4}_activity_{year}.csv", required: false, kind: activity}
+    login_probe:
+      url: https://online.citi.com/US/ag/dashboard
+      selector: "a[href*='signoff' i], a[href*='logout' i], button[aria-label*='sign off' i]"
+    steps:
+      - Download each monthly statement with the native control; an overlay can cover it, so fall back to the document URL fetched in page.
+      - Fetch the statement list and per-statement documents with credentials included when they arrive as JSON with base64 PDF content.
+      - If the date input cannot be filled, scrape the transaction rows from the DOM and label the manifest row native=false with technique dom_scrape.
+      - Also fetch the statement that straddles the year boundary so opening and closing balances can be checked.
+    reference_doc: null
+    verified_on: "2026-10-15"
+
+  barclays:
+    aliases: [barclays, barclaysus]
+    mode: managed
+    technique: click_download
+    fallback_techniques: [inpage_fetch]
+    deliverables:
+      - {name_pattern: "{institution_slug}_{last4}_activity_{year}.csv", required: true, kind: activity}
+      - {name_pattern: "{institution_slug}_{last4}_annual_{year}.pdf", required: false, kind: annual}
+    login_probe:
+      url: https://www.barclaysus.com/
+      selector: "a[href*='logout' i], a[href*='signout' i], button[aria-label*='sign out' i]"
+    steps:
+      - Export the full-year transaction CSV with the native control and wait at most 25000 ms for the download.
+      - The annual summary opens in a viewer popup with no download event; fetch the popup document URL in page with credentials included and write the bytes.
+      - Record NONE for tax forms with the portal-availability caveat when no form section exists.
+    reference_doc: null
+    verified_on: "2026-10-15"
+
+  apple_card:
+    aliases: [applecard, apple]
+    mode: managed
+    technique: click_download
+    fallback_techniques: [inpage_fetch]
+    deliverables:
+      - {name_pattern: "{institution_slug}_{last4}_stmt_{year}_{month}.pdf", required: true, kind: stmt}
+      - {name_pattern: "{institution_slug}_{last4}_activity_{year}.csv", required: false, kind: activity}
+    login_probe:
+      url: https://card.apple.com/
+      selector: "a[href*='signout' i], button[aria-label*='sign out' i]"
+    steps:
+      - Locate the export control by role and accessible name rather than by position.
+      - The export filters on the clearing date, so also export the adjacent month boundary to capture items that post across it.
+      - Download each monthly statement PDF and verify magic bytes and size.
+    reference_doc: null
+    verified_on: "2026-10-15"
+
+  paypal:
+    aliases: [paypal]
+    mode: relay
+    technique: relay_csv_report_center
+    fallback_techniques: [inpage_fetch, iphone_mirroring_files_icloud]
+    deliverables:
+      - {name_pattern: "{institution_slug}_{last4}_activity_{year}.csv", required: true, kind: activity}
+      - {name_pattern: "{institution_slug}_{last4}_stmt_{year}_{month}.pdf", required: false, kind: stmt}
+      - {name_pattern: "{institution_slug}_{last4}_1099_{year}.pdf", required: false, kind: "1099"}
+    login_probe:
+      url: https://www.paypal.com/myaccount/summary
+      selector: "a[href*='logout' i], button[aria-label*='log out' i]"
+    steps:
+      - This site blocks managed browsers; use the relay to the human's own browser session and never start a managed login.
+      - Open the report center, create the full-year activity report as CSV, and download it when it is ready.
+      - A step-up password prompt can appear; stop and report it, the human enters it.
+      - Monthly statements may need a blob download hook on the viewer page; install it before triggering the download and read the blob bytes.
+      - Record NONE for tax forms with the portal-availability caveat when none is offered.
+    reference_doc: docs/skills/references/IPHONE_MIRRORING_RECIPE.md
+    verified_on: "2026-10-15"
+
+  venmo:
+    aliases: [venmo]
+    mode: relay
+    technique: relay_csv_report_center
+    fallback_techniques: [url_replay, iphone_mirroring_files_icloud]
+    deliverables:
+      - {name_pattern: "{institution_slug}_{last4}_activity_{year}_{month}.csv", required: true, kind: activity}
+      - {name_pattern: "{institution_slug}_{last4}_1099_{year}.pdf", required: false, kind: "1099"}
+    login_probe:
+      url: https://account.venmo.com/
+      selector: "a[href*='logout' i], button[aria-label*='sign out' i]"
+    steps:
+      - Use the relay to the human's own browser session; the managed browser is not accepted.
+      - Export one CSV per month by switching the month in the statement URL, because the date picker is not clickable.
+      - Keep the tab alive between months; a busy tab returns an error, so wait and retry once.
+      - Record NONE for tax forms with the portal-availability caveat when none is offered.
+    reference_doc: docs/skills/references/IPHONE_MIRRORING_RECIPE.md
+    verified_on: "2026-10-15"
+
+  venmo_card:
+    aliases: [venmocard]
+    mode: phone_mirror
+    technique: iphone_mirroring_files_icloud
+    fallback_techniques: []
+    deliverables:
+      - {name_pattern: "{institution_slug}_{last4}_stmt_{year}_{month}.pdf", required: true, kind: stmt}
+    login_probe:
+      url: https://account.venmo.com/
+      selector: "a[href*='logout' i], button[aria-label*='sign out' i]"
+    steps:
+      - The statement list exists only in the phone app; follow the iPhone Mirroring recipe end to end.
+      - Open each statement in the app, use Share, then Save to Files, into the agreed iCloud Drive folder.
+      - Poll the folder, verify each PDF by magic bytes and size, then register it with the artifact index.
+      - Never use AirDrop and never send a file to an unverified device; stop and report on any passcode or Apple ID prompt.
+    reference_doc: docs/skills/references/IPHONE_MIRRORING_RECIPE.md
+    verified_on: "2026-10-15"
+
+  schwab:
+    aliases: [schwab, charlesschwab]
+    mode: managed
+    technique: click_download
+    fallback_techniques: [dom_scrape, inpage_fetch]
+    deliverables:
+      - {name_pattern: "{institution_slug}_{last4}_1099_{year}.pdf", required: true, kind: "1099"}
+      - {name_pattern: "{institution_slug}_{last4}_stmt_{year}_{month}.pdf", required: false, kind: stmt}
+      - {name_pattern: "{institution_slug}_{last4}_annual_{year}.pdf", required: false, kind: annual}
+    login_probe:
+      url: https://client.schwab.com/clientapps/accounts/summary
+      selector: "a[href*='logout' i], button[aria-label*='log out' i]"
+    steps:
+      - Open the tax-forms or statements document center for the account.
+      - The default date filter shows only recent documents; set the date select to the tax year through the DOM and dispatch a change event.
+      - Skip options of zero size; a retirement-account contribution form can be listed separately from the composite tax document.
+      - Download with the native control; if no download event arrives, fetch the document URL in page.
+    reference_doc: null
+    verified_on: "2026-10-15"
+
+  stripe:
+    aliases: [stripe]
+    mode: api
+    technique: url_replay
+    fallback_techniques: [click_download]
+    deliverables:
+      - {name_pattern: "{institution_slug}_{last4}_activity_{year}.csv", required: true, kind: activity}
+      - {name_pattern: "{institution_slug}_{last4}_1099_{year}.pdf", required: false, kind: "1099"}
+    login_probe:
+      url: https://dashboard.stripe.com/
+      selector: "a[href*='logout' i], button[aria-label*='sign out' i]"
+    steps:
+      - Use the provider's command-line client in live mode, never the default test mode.
+      - Page through each list (charges, refunds, payouts, balance transactions) until there are no more pages; a single page is not a complete export.
+      - Write each list as one export file for the tax year and record the row count in the manifest.
+      - The live key expires periodically; a rejected key is an auth_blocked report, not something to work around.
+    reference_doc: null
+    verified_on: "2026-10-15"

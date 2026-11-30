@@ -1,0 +1,5 @@
+Date,Time,TimeZone,Name,Type,Status,Currency,Gross,Fee,Net,From Email Address,To Email Address,Transaction ID,Reference Txn ID,Balance
+01/05/2026,10:00:00,PST,Synthetic Buyer,Payment Received,Completed,USD,100.00,-3.20,96.80,buyer@example.invalid,seller@example.invalid,SYNTHPP001,SYNTHREF001,196.80
+01/06/2026,11:00:00,PST,Synthetic Donor,Donation Received,Completed,USD,50.00,0.00,50.00,donor@example.invalid,seller@example.invalid,SYNTHPP002,,246.80
+01/07/2026,12:00:00,PST,,General Withdrawal,Completed,USD,-80.00,0.00,-80.00,seller@example.invalid,,SYNTHPP003,,166.80
+01/08/2026,13:00:00,PST,,Bank Deposit to PP Account,Completed,USD,200.00,0.00,200.00,,seller@example.invalid,SYNTHPP004,,366.80

@@ -1,0 +1,31 @@
+# Packaged default role routing, egress policy, and soft per-role budgets for finance_cli.gateway (H4/H18/H5).
+# Per-user overrides are DB-resident in `settings` (`gateway.routes`, and
+# `agent.role.<role>.max_budget_usd|provider|model` written by `agent role set`).
+# `max_budget_usd` is the soft per-run cap; the effective cap is min(role cap, skill max_budget_usd).
+roles:
+  author:
+    routes:
+      - provider: anthropic
+        model: claude-sonnet-4-6
+    max_budget_usd: 5.0
+  reviewer:
+    routes:
+      - provider: anthropic
+        model: claude-opus-5-5
+    require_distinct_from: author
+    max_budget_usd: 2.0
+  advisor:
+    routes:
+      - provider: anthropic
+        model: claude-haiku-5-5
+    max_concurrent_children: 1
+    max_budget_usd: 2.0
+  driver:
+    routes:
+      - provider: anthropic
+        model: claude-haiku-5-5
+    max_concurrent_children: 1
+    max_budget_usd: 1.5
+egress:
+  allowed_providers:
+    - anthropic

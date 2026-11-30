@@ -1,0 +1,2 @@
+﻿Date,Time,TimeZone,Name,Type,Status,Currency,Gross,Fee,Net,From Email Address,To Email Address,Transaction ID,Reference Txn ID,Balance
+01/05/2026,10:00:00,PST,Synthetic Buyer,Payment Received,Completed,USD,100.00,-3.20,96.80,buyer@example.invalid,seller@example.invalid,SYNTHPP201,SYNTHREF201,196.80

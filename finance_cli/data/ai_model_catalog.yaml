@@ -1,0 +1,125 @@
+providers:
+  openai:
+    endpoint: "https://api.openai.com/v1/chat/completions"
+    key_env: "OPENAI_API_KEY"
+    max_tokens_param: "max_tokens"
+    label: "OpenAI"
+  claude:
+    endpoint: "https://api.anthropic.com/v1/messages"
+    key_env: "ANTHROPIC_API_KEY"
+    headers:
+      anthropic-version: "2023-06-01"
+    optional_headers_from_env:
+      anthropic-workspace-id: "ANTHROPIC_WORKSPACE_ID"
+    max_tokens_param: "max_tokens"
+    label: "Anthropic"
+models:
+  - prefix: "gpt-6"
+    provider: "openai"
+    omit: ["temperature"]
+    max_tokens_param: "max_completion_tokens"
+    pricing: null
+  - prefix: "gpt-6.1-sol"
+    provider: "openai"
+    omit: ["temperature"]
+    max_tokens_param: "max_completion_tokens"
+    tier: "flagship"
+    pricing: {in: 2000000, out: 10000000, cache_w: 0, cache_r: 0}
+    pricing_source: null
+    verified_on: null
+  - prefix: "gpt-6-luna"
+    provider: "openai"
+    omit: ["temperature"]
+    max_tokens_param: "max_completion_tokens"
+    tier: "small"
+    pricing: {in: 100000, out: 500000, cache_w: 125000, cache_r: 10000}
+    pricing_source: "https://developers.openai.com/api/docs/guides/latest-model#update-api-and-model-parameters"
+    verified_on: "2026-10-16"
+    profiles: ["transcription"]
+  - prefix: "gpt-4.1-mini"
+    provider: "openai"
+    tier: "small"
+    pricing: {in: 400000, out: 1600000, cache_w: 0, cache_r: 0}
+    pricing_source: "https://openai.com/api/pricing/"
+    verified_on: "2026-01-01"
+  - prefix: "gpt-4.1"
+    provider: "openai"
+    tier: "standard"
+    pricing: {in: 2000000, out: 8000000, cache_w: 0, cache_r: 0}
+    pricing_source: "https://openai.com/api/pricing/"
+    verified_on: "2026-01-01"
+  - prefix: "gpt-4o-mini"
+    provider: "openai"
+    tier: "small"
+    pricing: {in: 150000, out: 600000, cache_w: 0, cache_r: 0}
+    pricing_source: "https://openai.com/api/pricing/"
+    verified_on: "2026-01-01"
+  - prefix: "gpt-4o"
+    provider: "openai"
+    tier: "standard"
+    pricing: {in: 2500000, out: 10000000, cache_w: 0, cache_r: 0}
+    pricing_source: "https://openai.com/api/pricing/"
+    verified_on: "2026-01-01"
+  - prefix: "claude-opus-5-5"
+    provider: "claude"
+    omit: ["temperature"]
+    max_tokens_param: "max_tokens"
+    tier: "flagship"
+    pricing: {in: 4000000, out: 20000000, cache_w: 5000000, cache_r: 200000}
+    pricing_source: null
+    verified_on: null
+  - prefix: "claude-sonnet-5-5"
+    provider: "claude"
+    omit: ["temperature"]
+    max_tokens_param: "max_tokens"
+    tier: "standard"
+    pricing: {in: 2000000, out: 10000000, cache_w: 2500000, cache_r: 100000}
+    pricing_source: null
+    verified_on: null
+  - prefix: "claude-haiku-5-5"
+    provider: "claude"
+    omit: ["temperature"]
+    max_tokens_param: "max_tokens"
+    tier: "small"
+    pricing: {in: 100000, out: 500000, cache_w: 125000, cache_r: 10000}
+    pricing_source: "https://platform.claude.com/docs/en/about-claude/pricing"
+    verified_on: "2026-10-16"
+    profiles: ["transcription"]
+  - prefix: "claude-haiku-4-5"
+    provider: "claude"
+    tier: "small"
+    pricing: {in: 1000000, out: 5000000, cache_w: 1250000, cache_r: 100000}
+    pricing_source: "https://platform.claude.com/docs/en/about-claude/pricing"
+    verified_on: "2025-10-01"
+  - prefix: "claude-sonnet-4-6"
+    provider: "claude"
+    tier: "standard"
+    pricing: {in: 3000000, out: 15000000, cache_w: 3750000, cache_r: 300000}
+    pricing_source: "https://platform.claude.com/docs/en/about-claude/pricing"
+    verified_on: "2025-10-01"
+  - prefix: "claude-sonnet-4-5"
+    provider: "claude"
+    tier: "standard"
+    pricing: {in: 3000000, out: 15000000, cache_w: 3750000, cache_r: 300000}
+    pricing_source: "https://platform.claude.com/docs/en/about-claude/pricing"
+    verified_on: "2025-10-01"
+  - prefix: "claude-sonnet-4"
+    provider: "claude"
+    tier: "standard"
+    pricing: {in: 3000000, out: 15000000, cache_w: 3750000, cache_r: 300000}
+    pricing_source: "https://platform.claude.com/docs/en/about-claude/pricing"
+    verified_on: "2025-05-01"
+  - prefix: "claude-3-7-sonnet"
+    provider: "claude"
+    tier: "standard"
+    pricing: {in: 3000000, out: 15000000, cache_w: 3750000, cache_r: 300000}
+    pricing_source: "https://platform.claude.com/docs/en/about-claude/pricing"
+    verified_on: "2025-02-01"
+defaults:
+  transcription:
+    - {provider: "openai", model: "gpt-6-luna"}
+    - {provider: "claude", model: "claude-haiku-5-5"}
+error_signatures:
+  - {provider: "claude", status: 400, body_contains: "workspace", code: "workspace_header_required"}
+  - {provider: "openai", status: 400, body_contains: "temperature", code: "unsupported_parameter"}
+  - {provider: "claude", status: 400, body_contains: "temperature", code: "unsupported_parameter"}

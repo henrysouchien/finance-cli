@@ -1,0 +1,4 @@
+Date,Time,TimeZone,Name,Type,Status,Currency,Gross,Fee,Net,From Email Address,To Email Address,Transaction ID,Reference Txn ID,Balance
+01/05/2026,10:00:00,PST,Synthetic Buyer,Payment Received,Completed,USD,25.00,0.00,25.00,buyer@example.invalid,seller@example.invalid,SYNTHPP101,,25.00
+01/06/2026,11:00:00,PST,Synthetic Broken,Payment Received,Completed,USD,not-a-number,0.00,0.00,broken@example.invalid,seller@example.invalid,SYNTHPP102,,25.00
+01/07/2026,12:00:00,PST,Synthetic Pending,Payment Received,Pending,USD,40.00,0.00,40.00,pending@example.invalid,seller@example.invalid,SYNTHPP103,,25.00

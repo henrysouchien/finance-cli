@@ -1,0 +1,21 @@
+# Synthetic placeholders only. Matches are review candidates, never automatic deletions.
+contractors:
+  - acme
+  - sample
+  - test
+  - placeholder
+  - demo
+  - john doe
+  - jane doe
+  - example
+mileage_log:
+  - sample
+  - test
+  - demo
+  - placeholder
+  - example
+  - client visit (sample)
+# Transactions are report-only and have no data_origin column.
+transactions:
+  source: manual
+  import_batch_id: null

@@ -1,0 +1,165 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "verdict.schema.json",
+  "title": "Tax return review verdict v1",
+  "description": "Structured verdict emitted by the return reviewer and validated by `tax review submit --file` (04 W-C / W4). Deterministic checks D1-D12 are recomputed and attached by the CLI under checks[].mode='deterministic'; values for them in the submitted file are never trusted. Rules enforced here: verdict=GO requires zero blocker findings and no `not_performed` entry for a required agent check (x-required-agent-checks, kept in lockstep with review_checklist.yaml by tests); verdict=NO_GO requires at least one blocker finding. The CLI additionally enforces the <=120 word summary_plain limit and that every required agent check is covered by a check or a not_performed entry.",
+  "type": "object",
+  "x-required-agent-checks": ["A2", "A3", "A4", "A5", "A6", "A7", "A9"],
+  "required": [
+    "schema_version",
+    "year",
+    "snapshot_sha256",
+    "entry_readback_sha256",
+    "author",
+    "reviewer",
+    "verdict",
+    "summary_plain",
+    "checks",
+    "findings",
+    "not_performed",
+    "generated_at"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "year": {"type": "integer", "minimum": 2000, "maximum": 2100},
+    "snapshot_sha256": {"$ref": "#/$defs/sha256"},
+    "entry_readback_sha256": {"$ref": "#/$defs/sha256"},
+    "author": {"$ref": "#/$defs/author"},
+    "reviewer": {"$ref": "#/$defs/reviewer"},
+    "verdict": {"enum": ["GO", "GO_WITH_CONDITIONS", "NO_GO"]},
+    "summary_plain": {"type": "string", "minLength": 1},
+    "checks": {"type": "array", "items": {"$ref": "#/$defs/check"}},
+    "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
+    "not_performed": {"type": "array", "items": {"$ref": "#/$defs/not_performed"}},
+    "generated_at": {"type": "string", "format": "date-time", "minLength": 1}
+  },
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {"properties": {"verdict": {"const": "GO"}}, "required": ["verdict"]},
+      "then": {
+        "properties": {
+          "findings": {
+            "items": {"properties": {"severity": {"not": {"const": "blocker"}}}}
+          },
+          "not_performed": {
+            "items": {
+              "properties": {
+                "check_id": {"not": {"enum": ["A2", "A3", "A4", "A5", "A6", "A7", "A9"]}}
+              }
+            }
+          },
+          "checks": {
+            "items": {
+              "if": {"properties": {"status": {"const": "not_performed"}}, "required": ["status"]},
+              "then": {
+                "properties": {
+                  "id": {"not": {"enum": ["A2", "A3", "A4", "A5", "A6", "A7", "A9"]}}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {"properties": {"verdict": {"const": "NO_GO"}}, "required": ["verdict"]},
+      "then": {
+        "properties": {
+          "findings": {
+            "contains": {"type": "object", "required": ["severity"], "properties": {"severity": {"const": "blocker"}}},
+            "minContains": 1
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^(?:sha256:)?[0-9a-fA-F]{64}$"
+    },
+    "author": {
+      "type": "object",
+      "required": ["run", "provider", "model_id", "role"],
+      "properties": {
+        "run": {"type": "string", "minLength": 1},
+        "provider": {"type": "string", "minLength": 1},
+        "model_id": {"type": "string", "minLength": 1},
+        "role": {"const": "author"}
+      },
+      "additionalProperties": false
+    },
+    "reviewer": {
+      "type": "object",
+      "required": ["run", "provider", "model_id", "role", "skill"],
+      "properties": {
+        "run": {"type": "string", "minLength": 1},
+        "provider": {"type": "string", "minLength": 1},
+        "model_id": {"type": "string", "minLength": 1},
+        "role": {"const": "reviewer"},
+        "skill": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": false
+    },
+    "evidence": {
+      "type": "object",
+      "required": ["kind", "ref"],
+      "properties": {
+        "kind": {"enum": ["url", "file", "db_row", "page"]},
+        "ref": {"type": "string", "minLength": 1},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "as_of": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": true
+    },
+    "check": {
+      "type": "object",
+      "required": ["id", "mode", "status"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^(?:[AD][0-9]+|[A-Z]{2}-[0-9]+)$"},
+        "mode": {"enum": ["agent", "deterministic"]},
+        "status": {"enum": ["pass", "fail", "not_applicable", "not_performed"]},
+        "notes": {"type": "string"},
+        "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}}
+      },
+      "additionalProperties": true
+    },
+    "finding": {
+      "type": "object",
+      "required": ["id", "check_id", "severity", "title"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "check_id": {"type": "string", "pattern": "^(?:[AD][0-9]+|[A-Z]{2}-[0-9]+)$"},
+        "severity": {"enum": ["blocker", "major", "minor", "info"]},
+        "title": {"type": "string", "minLength": 1},
+        "detail": {"type": "string"},
+        "affects": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "form": {"type": "string"},
+              "line": {"type": "string"},
+              "entry_key": {"type": "string"}
+            },
+            "additionalProperties": true
+          }
+        },
+        "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
+        "recommended_action": {"enum": ["fix", "waive", "defer_post_filing", "answer"]},
+        "amount_cents": {"type": "integer"}
+      },
+      "additionalProperties": true
+    },
+    "not_performed": {
+      "type": "object",
+      "required": ["check_id", "reason"],
+      "properties": {
+        "check_id": {"type": "string", "pattern": "^(?:[AD][0-9]+|[A-Z]{2}-[0-9]+)$"},
+        "reason": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,233 @@
+# CPA-grade return-review checklist (04 W-C / W4).
+#
+# Deterministic checks D1-D12 are recomputed in code by `finance_cli.tax_review`
+# on every `tax review plan|submit` and `tax gate`; their results are attached to
+# the stored verdict under `checks[].mode = "deterministic"` and are never taken
+# from the reviewer's submitted file. Agent checks A1-A10 are the reviewer's
+# structured judgment items: the verdict must cover every `required: true` check
+# or list it under `not_performed` (which forces GO_WITH_CONDITIONS at best).
+#
+# `thresholds` are defaults and may be overridden through `tax_policy_overrides`
+# (policy = 'review_checklist'). The reviewer is told WHAT to verify, never which
+# merchant or customer to look at.
+version: 1
+
+thresholds:
+  # D6: a line is flagged when BOTH |delta| > yoy_abs_cents AND |delta|/|prior| > yoy_pct.
+  yoy_pct: 0.25
+  yoy_abs_cents: 500000
+  # D3: software totals vs expected_totals tolerance (integer cents).
+  totals_tolerance_cents: 100
+  # compute_deadline default ack window (minutes before local midnight of the due date).
+  deadline_buffer_min: 60
+
+sampling:
+  # `tax review plan` picks top-N expense lines by amount plus k seeded-random rows.
+  top_n: 10
+  random_k: 5
+
+# D6 maps `tax_prior_returns` columns onto current-year entry/summary keys.
+yoy_lines:
+  - prior_field: schedule_c_net_cents
+    label: Schedule C net profit
+    current_keys: ["schedule_c.line_31"]
+  - prior_field: agi_cents
+    label: Adjusted gross income
+    current_keys: ["agi", "form_1040.agi", "federal.agi"]
+  - prior_field: total_income_cents
+    label: Total income
+    current_keys: ["total_income", "form_1040.total_income", "federal.total_income"]
+  - prior_field: total_tax_cents
+    label: Total tax
+    current_keys: ["total_tax", "form_1040.total_tax", "federal.total_tax"]
+
+# D8: artifacts the pre-send packet must contain (`tax presend-packet`).
+required_artifacts:
+  - id: diagnostics
+    title: Software diagnostics capture
+    severity: blocker
+  - id: federal_summary
+    title: Federal tax summary (text + screenshot)
+    severity: major
+  - id: state_summary
+    title: State tax summary for every state return (text + screenshot)
+    severity: major
+  - id: worksheets
+    title: Carryforward / NOL / Form 8829 worksheet captures
+    severity: major
+  - id: printed_return
+    title: Printed return PDF with sha256 (software print/preview before payment)
+    severity: major
+  - id: explainer
+    title: explainer.json (profit waterfall, estimates, carryforwards, home-office comparison)
+    severity: major
+
+deterministic_checks:
+  - id: D1
+    title: Snapshot hash equals the entered payload hash and the latest frozen snapshot has not drifted
+    severity: blocker
+    mode: deterministic
+    required: true
+    gate: G0
+  - id: D2
+    title: "`tax entry verify` reports zero unexplained mismatches, missing/extra entries, do_not_enter violations or duplicate expense groups"
+    severity: blocker
+    mode: deterministic
+    required: true
+    gate: G4
+  - id: D3
+    title: Software totals (AGI / refund / balance) match expected_totals within the totals tolerance
+    severity: blocker
+    mode: deterministic
+    required: true
+    gate: G4
+  - id: D4
+    title: Every payment in the entry readback ties to a verified tax_payments row (designation_verified=1, included_in_filing=1)
+    severity: blocker
+    mode: deterministic
+    required: true
+    gate: G3
+  - id: D5
+    title: "`tax readiness` blockers are zero (or waived) and there are no duplicate Schedule C expense groups"
+    severity: blocker
+    mode: deterministic
+    required: true
+    gate: G5
+  - id: D6
+    title: Year-over-year variance per line beyond yoy thresholds has an explanation item
+    severity: major
+    mode: deterministic
+    required: true
+    gate: null
+  - id: D7
+    title: Return is not past the taxpayer-local filing deadline (extended when an extension was filed)
+    severity: blocker
+    mode: deterministic
+    required: true
+    gate: G6
+  - id: D8
+    title: Required pre-send packet artifacts are present (diagnostics blocker; the rest major)
+    severity: blocker
+    mode: deterministic
+    required: true
+    gate: G4
+  - id: D9
+    title: Reviewer is distinct from the author (distinct run; distinct (provider, model_id) when review.require_distinct_model)
+    severity: blocker
+    mode: deterministic
+    required: true
+    gate: G7
+  - id: D10
+    title: Zero open blocker or advisor_blocker review items
+    severity: blocker
+    mode: deterministic
+    required: true
+    gate: G2
+  - id: D11
+    title: Zero open user_question review items (every user question has an evidence-referenced answer)
+    severity: blocker
+    mode: deterministic
+    required: true
+    gate: G2
+  - id: D12
+    title: Review is not STALE (snapshot, entry readback and payments unchanged since REVIEWED)
+    severity: blocker
+    mode: deterministic
+    required: true
+    gate: G0
+
+agent_checks:
+  - id: A1
+    title: IRS account/return transcript tie-out
+    severity: major
+    mode: agent
+    required: false
+    description: >-
+      Tie prior-year AGI, estimated payments and carryover amounts on the return to the
+      user-supplied IRS transcript. Record `not_performed` with a reason when no
+      transcript is available; do not infer transcript values.
+    evidence_required: Transcript file reference (path + sha256) and the matched line values.
+  - id: A2
+    title: Credit and deduction eligibility with citation
+    severity: blocker
+    mode: agent
+    required: true
+    description: >-
+      For every credit or deduction claimed (and every one a taxpayer with this profile
+      could claim but did not), test eligibility against the current statute or form
+      instructions and cite the source URL with the date it was read.
+    evidence_required: Source URL and as_of date for each eligibility determination.
+  - id: A3
+    title: Sampled Schedule C substantiation
+    severity: blocker
+    mode: agent
+    required: true
+    description: >-
+      Substantiate the sampling plan from `tax review plan` (top-N expense lines plus the
+      seeded-random rows): each sampled line has a business purpose, a document, and the
+      right Schedule C line. Report the sampled ids and any line that fails.
+    evidence_required: Sampled transaction ids, supporting document references, and the plan seed.
+  - id: A4
+    title: Mixed-use and category treatment against confirmed rulings
+    severity: major
+    mode: agent
+    required: true
+    description: >-
+      Compare mixed-use and judgment-category deductions with the user's confirmed
+      rulings (use_type, deduction percentage) and flag any deduction that departs from
+      a ruling or lacks one.
+    evidence_required: Ruling ids and the Schedule C lines they govern.
+  - id: A5
+    title: State and local completeness
+    severity: blocker
+    mode: agent
+    required: true
+    description: >-
+      Walk the jurisdiction checklist in `state_checklists/<ST>.yaml` (NY ships; any other
+      state returns `not_supported` and must be reported as not_performed with a reason).
+    evidence_required: Checklist id per state/local item and the software page or summary capturing the answer.
+  - id: A6
+    title: Carryforwards, NOL and Form 8829 worksheets
+    severity: blocker
+    mode: agent
+    required: true
+    description: >-
+      Verify carryforward, NOL and home-office (Form 8829) worksheet captures against the
+      frozen carryforward entries; an NOL must never appear as a current-year deduction.
+    evidence_required: Worksheet capture references with sha256 and the carryforward entry keys they tie to.
+  - id: A7
+    title: Discharge of every [VERIFY-LIVE] item
+    severity: major
+    mode: agent
+    required: true
+    description: >-
+      Every statutory value or rule flagged `[VERIFY-LIVE]` (tax tables, deadlines,
+      thresholds) is confirmed against the live primary source or listed as an open item.
+    evidence_required: URL, as_of date, and the confirmed value for each discharged item.
+  - id: A8
+    title: Profit motive and commingling
+    severity: major
+    mode: agent
+    required: false
+    description: >-
+      Assess hobby-loss exposure (profit-motive indicators across years) and personal /
+      business commingling in the sampled lines.
+    evidence_required: Profit-motive indicators considered and commingling findings with row ids.
+  - id: A9
+    title: Software diagnostics review
+    severity: blocker
+    mode: agent
+    required: true
+    description: >-
+      Read the filing-software diagnostics capture end to end; every error, warning and
+      "review" flag is resolved or recorded as a finding.
+    evidence_required: Diagnostics capture reference (path + sha256) and the disposition of each flag.
+  - id: A10
+    title: Prior-session carry-over
+    severity: minor
+    mode: agent
+    required: false
+    description: >-
+      Review prior-session notes, advisor findings and user questions for items not yet
+      reflected in `tax_review_items`; open an item for each.
+    evidence_required: Note or message references that were checked.
