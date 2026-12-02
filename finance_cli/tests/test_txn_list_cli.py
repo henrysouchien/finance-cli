@@ -140,12 +140,13 @@ def test_txn_list_use_type_account_source_and_payment_filters(tmp_path: Path, mo
 
     assert _list_ids(["--use-type", "Business"], capsys) == {"f2", "f5"}
     assert _list_ids(["--use-type", "personal"], capsys) == {"f3"}
-    assert _list_ids(["--use-type", "NULL"], capsys) == {"f1", "f4"}
-    assert _list_ids(["--use-type", "null"], capsys) == {"f1", "f4"}
+    # f4 is a card payment: a use type does not apply to it, so --use-type never lists it.
+    assert _list_ids(["--use-type", "NULL"], capsys) == {"f1"}
+    assert _list_ids(["--use-type", "null"], capsys) == {"f1"}
     assert _list_ids(["--use-type", "NULL", "--account-id", "acct-a"], capsys) == {"f1"}
     assert _list_ids(["--account-id", "acct-b"], capsys) == {"f4", "f5"}
     assert _list_ids(["--source", "plaid"], capsys) == {"f1", "f2"}
-    assert _list_ids(["--source", "manual", "--use-type", "NULL"], capsys) == {"f4"}
+    assert _list_ids(["--source", "manual", "--use-type", "NULL"], capsys) == set()
     assert _list_ids(["--is-payment", "1"], capsys) == {"f4"}
     assert _list_ids(["--is-payment"], capsys) == {"f4"}
     assert _list_ids(["--is-payment", "true"], capsys) == {"f4"}

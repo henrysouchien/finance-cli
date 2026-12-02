@@ -620,12 +620,42 @@ def test_ingest_statement_dir_partial_failure(tmp_path: Path, monkeypatch, capsy
     ai_stub["extractor"] = _extractor
 
     code, result = _run_cli(["ingest", "statement", "--dir", str(folder)], capsys)
-    assert code == 0
-    assert result["status"] == "success"
+    assert code == 1
+    assert result["status"] == "partial_error"
     assert result["data"]["would_insert"] == 2
     assert result["data"]["errors"] == 1
     assert len(result["data"]["reports"]) == 2
     assert any("error" in item for item in result["data"]["reports"])
+
+
+def test_ingest_statement_dir_cli_names_each_failed_file_and_its_answer(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from finance_cli.commands import ingest as ingest_cmd
+    from finance_cli.extractors import institution_unknown
+
+    _setup_db(tmp_path, monkeypatch)
+    folder = tmp_path / "statements"
+    folder.mkdir()
+    _write_pdf(folder, "a_good.pdf", b"a")
+    bad = _write_pdf(folder, "b_unknown.pdf", b"b")
+    real_process = ingest_cmd._process_statement_file
+
+    def _process(conn, *, file_path, **kwargs):
+        if file_path.name == "b_unknown.pdf":
+            raise institution_unknown()
+        return real_process(conn, file_path=file_path, **kwargs)
+
+    monkeypatch.setattr(ingest_cmd, "_process_statement_file", _process)
+
+    code = main(["ingest", "statement", "--dir", str(folder), "--format", "cli"])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "errors=1 files=2" in out
+    assert "  a_good.pdf: would_insert=2 skipped_duplicates=0" in out
+    assert "  b_unknown.pdf: ERROR: [institution_unknown] Could not determine institution." in out
+    assert f"    RUN:  finance_cli ingest statement --file {bad} --backend " in out
+    assert out.rstrip().endswith("--institution '<institution name>'")
 
 
 def test_ingest_statement_dir_failure_rolls_back_partial_writes(
@@ -654,8 +684,8 @@ def test_ingest_statement_dir_failure_rolls_back_partial_writes(
         ["ingest", "statement", "--dir", str(folder), "--commit"],
         capsys,
     )
-    assert code == 0
-    assert result["status"] == "success"
+    assert code == 1
+    assert result["status"] == "partial_error"
     assert result["data"]["inserted"] == 2
     assert result["data"]["errors"] == 1
 
@@ -701,8 +731,8 @@ def test_ingest_statement_dir_replace_failure_does_not_delete_existing_rows(
         ["ingest", "statement", "--dir", str(folder), "--commit", "--replace"],
         capsys,
     )
-    assert second_code == 0
-    assert second_payload["status"] == "success"
+    assert second_code == 1
+    assert second_payload["status"] == "partial_error"
     assert second_payload["data"]["inserted"] == 0
     assert second_payload["data"]["errors"] == 1
 
@@ -733,6 +763,7 @@ def test_savepoint_inner_commit_suppressed(tmp_path: Path, monkeypatch, capsys) 
         extracted_total_cents=-1000,
         reconciled=False,
         warnings=[],
+        statement_account_type="credit_card",
     )
 
     class _FakeExtractor:

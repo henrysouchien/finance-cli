@@ -1023,6 +1023,12 @@ def _fmt_transfers_unlink(inp: dict[str, Any]) -> str:
     return f"Unlink transfer {str(inp.get('link_id', '?'))[:24]} ({mode})"
 
 
+def _fmt_txn_evidence_add(inp: dict[str, Any]) -> str:
+    mode = "apply" if _is_truthy(inp.get("commit")) else "preview"
+    kind = str(inp.get("kind") or "receipt")
+    return f"Link {kind} {str(inp.get('artifact_id', '?'))[:24]} to transaction {str(inp.get('txn_id', '?'))[:20]} ({mode})"
+
+
 _TOOL_SUMMARIES: dict[str, Callable[[dict[str, Any]], str]] = {
     "budget_set": _fmt_budget_set,
     "budget_update": _fmt_budget_update,
@@ -1203,6 +1209,7 @@ _TOOL_SUMMARIES: dict[str, Callable[[dict[str, Any]], str]] = {
     "transfers_detect": _fmt_transfers_detect,
     "transfers_link": _fmt_transfers_link,
     "transfers_unlink": _fmt_transfers_unlink,
+    "txn_evidence_add": _fmt_txn_evidence_add,
 }
 
 

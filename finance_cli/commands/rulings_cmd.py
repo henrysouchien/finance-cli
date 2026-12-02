@@ -9,7 +9,7 @@ from typing import Any
 
 from .. import approval_context, rulings as rulings_engine
 from ..exceptions import ValidationError
-from ..ledger_guard import count_key
+from ..ledger_guard import count_key, require_reason
 
 
 def register(subparsers, format_parent) -> None:
@@ -32,6 +32,9 @@ def register(subparsers, format_parent) -> None:
     p_add.add_argument("--personal-category-id", dest="personal_category_id")
     p_add.add_argument("--business-pct", dest="business_pct")
     p_add.add_argument("--business-pct-bp", dest="business_pct_bp", type=int)
+    p_add.add_argument("--business-amount-cents", dest="business_cents", type=int,
+                       help="exact business share in cents of the one transaction the ruling names "
+                            "(--match-scope txn_ids --txn-ids <id>); the rest is personal; not with --business-pct")
     p_add.add_argument("--use-type", dest="use_type", choices=["Business", "Personal"])
     p_add.add_argument("--treatment", choices=["ledger", "filing_adjustment"])
     p_add.add_argument("--schedule-c-line", dest="schedule_c_line")
@@ -127,8 +130,8 @@ def _g(args, name, default=None):
 def _commit_reason(args) -> str | None:
     commit = bool(_g(args, "commit", False))
     reason = _g(args, "reason")
-    if commit and not (reason and str(reason).strip()):
-        raise ValidationError("reason is required when commit=True (--reason)")
+    if commit:
+        return require_reason(reason, message="reason is required when commit=True (--reason)")
     return reason
 
 
@@ -192,9 +195,9 @@ def _build_ruling_from_args(args, conn) -> dict[str, Any]:
     if not scope:
         if spec.get("txn_ids"):
             scope = "txn_ids"
-        elif spec.get("account_ids") and not spec.get("description_contains"):
+        elif spec.get("account_ids") and not (spec.get("description_contains") or spec.get("description_regex")):
             scope = "account"
-        elif _g(args, "category") and not spec.get("description_contains"):
+        elif _g(args, "category") and not (spec.get("description_contains") or spec.get("description_regex")):
             scope = "category"
             spec.setdefault("category", str(_g(args, "category")))
         else:
@@ -232,6 +235,7 @@ def _build_ruling_from_args(args, conn) -> dict[str, Any]:
         ),
         "use_type": _g(args, "use_type"),
         "business_pct_bp": bp,
+        "business_cents": _g(args, "business_cents"),
         "treatment": _g(args, "treatment") or "ledger",
         "schedule_c_line": _g(args, "schedule_c_line"),
         "effective_from": _g(args, "effective_from"),
@@ -254,7 +258,39 @@ def handle_add(args, conn) -> dict[str, Any]:
         expect_plan=_g(args, "expect_plan"), actor=_actor(args, "agent"), surface=_surface(args),
         year=_g(args, "year"), ack_vendors=_g(args, "ack_vendors"),
     )
-    return _wrap("rulings.add", result, {"ruling_id": result.get("ruling_id"), "status": result.get("status")})
+    out = _wrap("rulings.add", result, {"ruling_id": result.get("ruling_id"), "status": result.get("status")})
+    out["cli_report"] = _add_report(result, year=_g(args, "year"))
+    return out
+
+
+def _add_report(result: dict[str, Any], *, year: Any) -> str:
+    """What an add did or would do, and the step that follows: a user's ruling is active once saved and goes
+    straight to preview/apply; an agent's ruling is saved as a proposal the user must confirm first."""
+    ruling = result["ruling"]
+    rid, status = result["ruling_id"], result["status"]
+    year = year or (str(ruling["effective_from"])[:4] if ruling.get("effective_from") else "<year>")
+    words = f"  {ruling.get('label')}: {rulings_engine.ruling_in_words(ruling)} (source {ruling.get('source')})"
+    after = (f"Then: finance_cli rulings confirm {rid}" if status == "proposed"
+             else f"Then: finance_cli rulings preview --year {year}")
+    if result["dry_run"]:
+        if not result["would_change"]:
+            return "\n".join([f"Ruling {rid} is already stored as {status}; nothing to save.", words,
+                              after.replace("Then", "Next")])
+        return "\n".join([
+            f"[PREVIEW] Would add ruling {rid} as {status}. Nothing saved.",
+            words,
+            f"Save: {result['next']}",
+            after + (" (the user confirms it; an agent's ruling does nothing until then)" if status == "proposed"
+                     else " (a user's ruling is active once saved; no confirm step)"),
+        ])
+    lines = [f"Saved ruling {rid} as {status}" + (f" ({result['batch_id']})." if result.get("batch_id") else "; it was already stored."), words]
+    if status == "proposed":
+        lines.append(f"Next: the user confirms it: finance_cli rulings confirm {rid}")
+    else:
+        lines.append(f"Next: finance_cli rulings preview --year {year}, then finance_cli rulings apply --year {year}")
+    if result.get("batch_id"):
+        lines.append(f"Undo: finance_cli ledger undo {result['batch_id']} --commit")
+    return "\n".join(lines)
 
 
 def handle_adopt(args, conn) -> dict[str, Any]:
@@ -282,7 +318,34 @@ def handle_list(args, conn) -> dict[str, Any]:
         conn, status=_g(args, "status"), year=_g(args, "year"), stale_vs_intake=stale
     )
     data = {"rulings": rulings, "count": len(rulings), "stale_vs_intake": stale}
-    return _wrap("rulings.list", data, {"count": len(rulings)})
+    out = _wrap("rulings.list", data, {"count": len(rulings)})
+    out["cli_report"] = _list_report(rulings, stale=stale)
+    return out
+
+
+def _list_report(rulings: list[dict[str, Any]], *, stale: bool) -> str:
+    if not rulings:
+        return "No stale intake rulings." if stale else "No rulings."
+    lines = [f"{len(rulings)} {'stale intake ' if stale else ''}ruling(s):"]
+    for ruling in rulings:
+        start, end = ruling.get("effective_from"), ruling.get("effective_to")
+        span = f"; effective {start or 'any date'} to {end or 'open-ended'}" if start or end else ""
+        lines.append(f"  {ruling['id']}  [{ruling.get('status')}, {ruling.get('provenance') or ruling.get('source')}]  {ruling.get('label')}: "
+                     f"{rulings_engine.ruling_in_words(ruling)}{span}"
+                     + (f"; stale: {ruling['stale_reason']}" if ruling.get("stale_reason") else ""))
+        lines.extend(_override_lines(ruling.get("user_overrides") or []))
+    proposed = [r for r in rulings if r.get("status") == "proposed"]
+    if proposed:
+        lines.append(f"{len(proposed)} proposed ruling(s) change nothing until the user confirms them: "
+                     "finance_cli rulings confirm --all-proposed")
+    return "\n".join(lines)
+
+
+def _override_lines(overrides: list[dict[str, Any]]) -> list[str]:
+    """A ruling's rows the user recategorized since: the user's category stands; the rule's no longer applies there."""
+    return [f"    recategorized by the user: {item['txn_id']} is {item['row_category'] or 'uncategorized'}, not the rule's "
+            f"{item['rule_category']}; the user's category stands and the rules do not change it back"
+            for item in overrides]
 
 
 def handle_show(args, conn) -> dict[str, Any]:
@@ -331,8 +394,14 @@ def _uncategorized_report(result: dict[str, Any]) -> str:
     for cluster in clusters:
         lines.append(
             f"  {cluster['count']:>4} txn  ${cluster['sum_cents'] / 100:>12,.2f}  {cluster['vendor_family']}"
+            f"  ids: {', '.join(cluster['sample_ids'])}"
+            + (f" (+{cluster['count'] - len(cluster['sample_ids'])} more)" if cluster["count"] > len(cluster["sample_ids"]) else "")
         )
-    lines.append('Rule on one with: finance_cli rulings add --label "..." --description-contains "..." ...')
+    lines.append("Categories: finance_cli cat list")
+    lines.append(
+        "Categorize one (category, use type and reason are your decision): finance_cli txn categorize <id> "
+        "--category '<category>' --use-type Business --reason '<why>'"
+    )
     return "\n".join(lines)
 
 
@@ -346,20 +415,31 @@ def _intake_proposal_report(result: dict[str, Any]) -> str:
         lines += [f"  {label}" for label in labels]
         lines.append(
             f"Save as proposals: finance_cli rulings propose --from-intake --year {year} --commit "
-            f"--reason '...' --expect-plan {result['plan_hash']}"
+            f"--reason 'rulings from the {year} intake answers' --expect-plan {result['plan_hash']}"
         )
         return "\n".join(lines)
     if not result.get("batch_id"):
         return f"No new rulings to propose from the {year} intake answers."
     lines = [f"Proposed {len(labels)} ruling(s) from the {year} intake answers (batch {result['batch_id']}):"]
     lines += [f"  {label}" for label in labels]
-    lines.append("Confirm them with: finance_cli rulings confirm --all-proposed")
+    lines.append("Review and confirm them: finance_cli rulings confirm --all-proposed")
     return "\n".join(lines)
 
 
 def handle_preview(args, conn) -> dict[str, Any]:
     result = rulings_engine.preview_rulings(conn, int(_g(args, "year")))
-    return _wrap("rulings.preview", result, {"year": int(_g(args, "year"))})
+    out = _wrap("rulings.preview", result, {"year": int(_g(args, "year"))})
+    overridden = [{**ruling, "user_overrides": overrides}
+                  for ruling in rulings_engine.list_rulings(conn, status="active", year=int(_g(args, "year")))
+                  if (overrides := ruling["user_overrides"])]
+    result["user_overrides"] = [{"ruling_id": ruling["id"], "label": ruling.get("label"), "rows": ruling["user_overrides"]}
+                                for ruling in overridden]
+    lines = [_apply_report(result, commit=False, conn=conn)]
+    for ruling in overridden:
+        lines.append(f"Rule {ruling.get('label')} ({ruling['id']}) no longer sets these rows' category:")
+        lines.extend(_override_lines(ruling["user_overrides"]))
+    out["cli_report"] = "\n".join(lines)
+    return out
 
 
 def handle_apply(args, conn) -> dict[str, Any]:
@@ -370,13 +450,14 @@ def handle_apply(args, conn) -> dict[str, Any]:
         expect_plan=_g(args, "expect_plan"), actor=_actor(args, "agent"), surface=_surface(args),
     )
     out = _wrap("rulings.apply", result, {"year": int(_g(args, "year"))})
-    out["cli_report"] = _apply_report(result, commit=commit)
+    out["cli_report"] = _apply_report(result, commit=commit, conn=conn)
     return out
 
 
-def _apply_report(result: dict[str, Any], *, commit: bool) -> str:
+def _apply_report(result: dict[str, Any], *, commit: bool, conn) -> str:
     year = result["year"]
-    transactions = len(result.get(count_key("applied", saved=commit)) or [])
+    applied = result.get(count_key("applied", saved=commit)) or []
+    transactions = len(applied)
     conflicts = len(result.get("conflicts") or [])
     if not commit:
         head = (
@@ -391,12 +472,42 @@ def _apply_report(result: dict[str, Any], *, commit: bool) -> str:
     else:
         head = f"Applied rulings for {year}: no transaction needed a change."
     lines = [head]
+
+    def side(values: dict[str, Any] | None) -> str:
+        values = values or {}
+        category = rulings_engine._category_name(conn, values.get("category_id")) if values.get("category_id") else None
+        return ", ".join(part for part in (
+            f"category {category or 'none'}" if "category_id" in values else None,
+            f"use {values.get('use_type') or 'none'}" if "use_type" in values else None,
+        ) if part) or "unchanged"
+
+    def half(cents: int, values: dict[str, Any]) -> str:
+        category = rulings_engine._category_name(conn, values.get("category_id")) if values.get("category_id") else None
+        return f"{cents / 100:,.2f} {str(values['use_type']).lower()} ({category or 'uncategorized'})"
+
+    for item in applied:
+        if item["action"] == "split":
+            change = (f"{side(item['from'])} -> split {half(item['business_cents'], item['to']['business'])} / "
+                      f"{half(item['personal_cents'], item['to']['personal'])}")
+        else:
+            change = f"{side(item['from'])} -> {side(item['to'])}"
+        lines.append(
+            f"  {item['txn_id']}  {item['date']}  {str(item['description'] or '')[:32]:<32}  "
+            f"{int(item['amount_cents'] or 0) / 100:>12,.2f}  {change}  (rule: {item['label']})"
+        )
     if conflicts:
         lines.append(f"{conflicts} transaction(s) match rulings that disagree and are left unchanged.")
     pending = result.get("not_applied")
     if pending:
-        where = ", ".join(f"{n} in {y}" for y, n in pending["by_year"].items())
-        lines.append(f"Still waiting for an apply: {pending['count']} transaction(s) ({where}).")
+        # An apply changes only its own year's rows; rows the active rules match in other years wait for theirs.
+        for other, count in sorted(pending["by_year"].items()):
+            if str(other) == str(year):
+                lines.append(f"{count} {year} transaction(s) the active rules match were not changed by this apply.")
+            else:
+                lines.append(
+                    f"Not changed by this {year} apply: {count} transaction(s) dated {other} the active rules match; "
+                    f"an apply changes only its own year's rows. Preview theirs: finance_cli rulings apply --year {other}"
+                )
     if result.get("next"):
         lines.append(f"{'Next' if not commit else 'Undo'}: {result['next']}")
     return "\n".join(lines)
@@ -410,7 +521,9 @@ def handle_confirm(args, conn) -> dict[str, Any]:
             conn, commit=commit, reason=reason, expect_plan=_g(args, "expect_plan"),
             actor=_actor(args, "user"), surface=_surface(args),
         )
-        return _wrap("rulings.confirm", result, {"count": result.get("count", 0)})
+        out = _wrap("rulings.confirm", result, {"count": result.get("count", 0)})
+        out["cli_report"] = _confirm_report(result, result["rulings"], target="--all-proposed", conn=conn)
+        return out
     rid = _g(args, "ruling_id") or _g(args, "id_opt") or _g(args, "id")
     if not rid:
         raise ValidationError("ruling id or --all-proposed is required")
@@ -418,7 +531,38 @@ def handle_confirm(args, conn) -> dict[str, Any]:
         conn, str(rid), commit=commit, reason=reason, expect_plan=_g(args, "expect_plan"),
         actor=_actor(args, "user"), surface=_surface(args),
     )
-    return _wrap("rulings.confirm", result, {"ruling_id": str(rid)})
+    out = _wrap("rulings.confirm", result, {"ruling_id": str(rid)})
+    changing = [result["ruling"]] if result["would_change"] else []
+    out["cli_report"] = _confirm_report(result, changing, target=str(rid), conn=conn)
+    return out
+
+
+def _confirm_report(result: dict[str, Any], rulings: list[dict[str, Any]], *, target: str, conn) -> str:
+    """What a confirm did or would do: each ruling it turns on, in the words the user reads on the card."""
+    if not rulings:
+        if target == "--all-proposed":
+            return "No proposed ruling to confirm; nothing changed."
+        return f"Ruling {target} is already active; nothing changed."
+    def category(ruling: dict[str, Any]) -> str:
+        name = rulings_engine._category_name(conn, ruling.get("category_id")) if ruling.get("category_id") else None
+        return f"; category {name}" if name else ""
+
+    shown = [f"  {ruling.get('label')}: {rulings_engine.ruling_in_words(ruling)}{category(ruling)}" for ruling in rulings]
+    if result["dry_run"]:
+        return "\n".join([
+            f"[PREVIEW] Would confirm {len(rulings)} ruling(s). Nothing saved.",
+            *shown,
+            f"Confirm with: finance_cli rulings confirm {target} --commit --reason 'user confirms these rulings' "
+            f"--expect-plan {result['plan_hash']}",
+        ])
+    years = sorted({str(ruling["effective_from"])[:4] for ruling in rulings if ruling.get("effective_from")})
+    return "\n".join([
+        f"Confirmed {len(rulings)} ruling(s) as {result['batch_id']}:",
+        *shown,
+        "Transactions change once the rulings are applied: finance_cli rulings preview --year "
+        + (years[0] if len(years) == 1 else "<year>"),
+        f"Undo: {result['next']}",
+    ])
 
 
 def handle_retire(args, conn) -> dict[str, Any]:

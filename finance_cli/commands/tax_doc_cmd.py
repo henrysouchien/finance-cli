@@ -55,18 +55,73 @@ def _incomplete_preview(args, required: tuple[tuple[str, str], ...]) -> dict[str
     }
 
 
-def _mutation_result(operation: str, data: dict[str, Any]) -> dict[str, Any]:
+def _money(cents: int) -> str:
+    return f"{'-' if cents < 0 else ''}${abs(cents) / 100:,.2f}"
+
+
+def _document_lines(document: dict[str, Any]) -> list[str]:
+    """A tax document as the user reads it: form, issuer, year, each box with its value and citation, the checks."""
+    account = f", account {document['account_id']}" if document.get("account_id") else ""
+    lines = [
+        f"{document['doc_type']} TY{document['tax_year']} from {document['issuer_name'] or document['issuer_key']}"
+        f" ({document['issuer_key']}{account}): status {document['status']}, version {document['version']}"
+    ]
+    for box in document.get("boxes") or []:
+        value = _money(int(box["value_cents"])) if box.get("value_cents") is not None else str(box.get("value_text"))
+        cite = f"  [p{box['page']}: {box['cite_text']}]" if box.get("cite_text") else ""
+        lines.append(f"  Box {box['box_code']:<4} {box.get('label') or '':<32} {value:>14}{cite}")
+    if document.get("lines"):
+        lines.append(f"  {len(document['lines'])} detail line(s)")
+    checks = document.get("checks") or []
+    failed = [check for check in checks if not check.get("passed")]
+    lines.append(
+        f"Checks: {len(checks) - len(failed)} passed, {len(failed)} failed"
+        + (" (" + ", ".join(f"{c['code']} {c.get('box_code') or ''}".strip() for c in failed) + ")" if failed else "")
+    )
+    lines.append(f"Document id: {document['id']}")
+    return lines
+
+
+def _citation_steps(document: dict[str, Any], *, preview_command: str | None = None,
+                    commit_command: str | None = None) -> list[str]:
+    """What fixes each box whose cited text is not on its page word for word: correct the payload and preview again
+    (before the form is saved), or read the box on the form and accept it with ``tax doc verify --visual-ok-hash``."""
+    failed = [check for check in document.get("checks") or []
+              if check.get("code") == "box_citation" and not check.get("passed")]
+    if not failed:
+        return []
+    lines = [f"Box {check['box_code']} (page {check['page']}): this text is not on the page word for word, so the form is "
+             f"needs_review: {check.get('cite_text')!r}"
+             + (f"; the page prints {' / '.join(repr(line) for line in check['page_lines'])}" if check.get("page_lines") else "")
+             for check in failed]
+    verify = shlex.join(["finance_cli", "tax", "doc", "verify", "--id", document["id"],
+                         "--visual-ok-hash", "<sha256 of your image of the box>", "--commit", "--reason", "<reason>"])
+    boxes = ", ".join(str(check["box_code"]) for check in failed)
+    if preview_command is not None:
+        lines.append(f"Next: set the payload text of box {boxes} to the words exactly as the page prints them, then preview "
+                     f"again: {preview_command}")
+        lines.append(f"Or save it as needs_review and accept the box once you have read it on the form: {commit_command}, "
+                     f"then {verify}")
+    else:
+        lines.append(f"Next, after reading box {boxes} on the form yourself: {verify}")
+    return lines
+
+
+def _mutation_result(operation: str, data: dict[str, Any], *, preview_command: str | None = None) -> dict[str, Any]:
     summary = {"dry_run": data["dry_run"], "would_change": data["would_change"]}
     if "idempotent" in data:
         summary["idempotent"] = data["idempotent"]
     state = "preview; no changes written" if data["dry_run"] else "committed"
     if data.get("idempotent"):
         state += "; document already imported"
-    report = f"tax doc {operation}: {state}."
-    report += "\n" + json.dumps(data["document"], indent=2, ensure_ascii=False)
-    if data["dry_run"] and data.get("next"):
-        report += f"\nNext: {data['next']}"
-    return {"data": data, "summary": summary, "cli_report": report}
+    lines = [f"tax doc {operation}: {state}.", *_document_lines(data["document"])]
+    new_import = preview_command is not None and data["dry_run"] and not data.get("idempotent")
+    steps = _citation_steps(data["document"], preview_command=preview_command if new_import else None,
+                            commit_command=data.get("next"))
+    lines.extend(steps)
+    if data["dry_run"] and data.get("next") and not (steps and new_import):
+        lines.append(f"Next: {data['next']}")
+    return {"data": data, "summary": summary, "cli_report": "\n".join(lines)}
 
 
 def _import(args, conn) -> dict[str, Any]:
@@ -99,8 +154,8 @@ def _import(args, conn) -> dict[str, Any]:
             command.extend(["--account-id", args.account_id])
         if args.payload is not None:
             command.extend(["--payload", args.payload])
-        command.extend(["--commit", "--reason", args.reason if args.reason is not None else "<reason>"])
-        data["next"] = shlex.join(command)
+        data["next"] = shlex.join([*command, "--commit", "--reason", args.reason if args.reason is not None else "<reason>"])
+        return _mutation_result("import", data, preview_command=shlex.join(command))
     return _mutation_result("import", data)
 
 
@@ -128,7 +183,7 @@ def _show(args, conn) -> dict[str, Any]:
     return {
         "data": document,
         "summary": {"id": document["id"], "status": document["status"]},
-        "cli_report": json.dumps(document, indent=2, ensure_ascii=False),
+        "cli_report": "\n".join([*_document_lines(document), *_citation_steps(document)]),
     }
 
 
@@ -190,12 +245,17 @@ def _identity(parser) -> None:
 
 
 def _configure_import(parser) -> None:
+    from .. import taxdocs
+
     parser.add_argument("--file", default=None)
     _year(parser)
     parser.add_argument("--issuer-key", dest="issuer_key", default=None)
     parser.add_argument("--type", dest="doc_type", default="auto")
     parser.add_argument("--account-id", dest="account_id", default=None)
-    parser.add_argument("--payload", default=None, help="Extraction payload JSON file")
+    parser.add_argument(
+        "--payload", default=None,
+        help=f"Extraction payload JSON file; {taxdocs.EXTRACTION_METHODS_TEXT}",
+    )
 
 
 def _configure_show(parser) -> None:
@@ -238,7 +298,9 @@ def register(tax_sub, format_parent) -> None:
         ("reconcile", "mut", "Reconcile tax documents", _configure_reconcile, "reconcile"),
         ("expected", "read", "Expected tax documents", _year, "expected"),
         ("recheck-corrected", "mut", "Recheck corrected documents", _year, "recheck_corrected"),
-        ("attest-none", "mut", "Attest no document was issued", _configure_attestation, "attest_none"),
+        ("attest-none", "mut",
+         "Record that a form (any type) was never issued; --reason carries the taxpayer's statement",
+         _configure_attestation, "attest_none"),
     )
     for name, mode, help_text, configure, handler in leaves:
         command_name = f"tax.doc.{name}"

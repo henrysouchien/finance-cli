@@ -76,6 +76,8 @@ dependencies = [
 dev = [
     "pytest>=7.0",
     "pytest-asyncio>=0.23",
+    # The full-suite commands in CLAUDE.md run on parallel workers (`-n`).
+    "pytest-xdist>=3.6",
     "httpx2>=2.5,<3",
     # pytest-postgresql imports psycopg at pytest startup; include the binary
     # wrapper so dev installs do not require a system libpq just to collect tests.

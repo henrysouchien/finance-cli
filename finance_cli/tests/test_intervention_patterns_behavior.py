@@ -316,6 +316,22 @@ def _seed_data_reach(conn, through: date) -> None:
     conn.commit()
 
 
+def _seed_saving_pace(conn, months: tuple[str, ...]) -> None:
+    """Income in each of ``months`` (``YYYY-MM``), well above the spending: a positive monthly saving pace."""
+    income_id = _category_id(conn, "Income: Salary", is_income=True)
+    for month in months:
+        conn.execute(
+            """
+            INSERT INTO transactions (
+                id, date, description, amount_cents, category_id,
+                is_payment, is_active, is_reviewed, source
+            ) VALUES (?, ?, 'Payroll', 500000, ?, 0, 1, 1, 'manual')
+            """,
+            (uuid.uuid4().hex, f"{month}-01", income_id),
+        )
+    conn.commit()
+
+
 def test_b1_subscription_drift_fires_at_15_percent_growth(tmp_path: Path, monkeypatch) -> None:
     db_path = _setup_db(tmp_path, monkeypatch)
     with connect(db_path) as conn:
@@ -378,6 +394,7 @@ def test_b1_runs_through_engine_and_receives_tier4_ladder(tmp_path: Path, monkey
     db_path = _setup_db(tmp_path, monkeypatch)
     with connect(db_path) as conn:
         _seed_goal(conn)
+        _seed_saving_pace(conn, ("2026-03", "2026-04", "2026-05"))
         _seed_subscription_charges(
             conn,
             amounts=(20_000, 20_000, 20_000, 23_000, 23_000, 23_000, 23_000),
@@ -612,6 +629,7 @@ def test_b7_runs_through_engine_and_receives_tier4_ladder(
     db_path = _setup_db(tmp_path, monkeypatch)
     with connect(db_path) as conn:
         _seed_goal(conn)
+        _seed_saving_pace(conn, ("2026-06", "2026-07", "2026-08"))
         dining_id = _category_id(conn, "Dining")
         _seed_b7_q4_history(conn, category_id=dining_id)
 
@@ -999,7 +1017,7 @@ def test_b4_runs_through_engine_and_action_queue(tmp_path: Path, monkeypatch) ->
         result = run_engine(conn, now=B4_PROMPT_NOW)
 
     assert any(item.pattern_id == "B-4" for item in result.interventions)
-    assert any(item.pattern_id == "B-4" for item in result.get_for_surface("action_queue"))
+    assert any(item.pattern_id == "B-4" for item in result.get_for_surface("agent_prompt"))
 
 
 def test_b4_suppresses_before_current_late_month_window(
@@ -1246,6 +1264,7 @@ def test_b5_runs_through_engine_and_receives_tier4_ladder(tmp_path: Path, monkey
     db_path = _setup_db(tmp_path, monkeypatch)
     with connect(db_path) as conn:
         _seed_goal(conn)
+        _seed_saving_pace(conn, ("2026-03", "2026-04", "2026-05"))
         category_id = _category_id(conn, "Dining")
         _seed_monthly_budget(conn, category_id=category_id, amount_cents=50_000)
         _seed_b3_expense(conn, category_id=category_id, txn_date="2026-03-10", amount_cents=32_000, description="Dining")

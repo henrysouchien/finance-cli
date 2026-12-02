@@ -9,14 +9,16 @@ forward to the next year. Mutating operations preview by default and write only 
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+import re
+import shlex
+from datetime import date, datetime, timezone
 from typing import Any
 
-from .. import tax_profile
-from ..advisory.tax_tables import default_prep_year
+from .. import tax_profile, tax_sources
+from ..commands.common import default_prep_year
 from ..exceptions import ValidationError
-from ..ledger_guard import LedgerPlan, canonical_mutation_envelope, record_batch, resolve_backup
-from .questions import QUESTIONS, QUESTIONS_BY_KEY, SECTIONS
+from ..ledger_guard import LedgerPlan, canonical_mutation_envelope, record_batch, reject_placeholder, resolve_backup
+from .questions import CLOSEOUT_ONLY_KEYS, QUESTIONS, QUESTIONS_BY_KEY, SECTIONS
 
 HOME_OFFICE_EXPENSE_FAMILIES = frozenset(
     {
@@ -99,6 +101,7 @@ def _require_reason(reason: str | None, *, next_command: str) -> str:
     text = str(reason or "").strip()
     if not text:
         raise _error("--reason is required with --commit", next_command=next_command, error_code="missing_reason")
+    reject_placeholder(text)
     return text
 
 
@@ -260,12 +263,117 @@ def _condition_holds(condition: dict[str, Any], values: dict[str, Any]) -> bool:
     raise ValueError(f"unknown applies_if op {op!r}")
 
 
-def _applies(question: dict[str, Any], values: dict[str, Any]) -> bool:
-    return all(_condition_holds(condition, values) for condition in question["applies_if"])
+def _applies(question: dict[str, Any], values: dict[str, Any], signals: set[str]) -> bool:
+    return all(_condition_holds(condition, values) for condition in question["applies_if"]) and all(
+        name in signals for name in question.get("relevant_if", ())
+    )
 
 
 def _applies_if_values(facts: list[dict[str, Any]]) -> dict[str, Any]:
     return {fact["fact_key"]: fact["value"] for fact in facts if fact["status"] in _APPLIES_IF_STATUSES}
+
+
+# The shipped tax tables carry no earned income credit limits, so this screen is a proxy that only
+# decides whether the credit questions are asked; it never decides eligibility. The ceiling sits
+# above every TY2025 limit with room for yearly inflation adjustments: the federal credit's highest
+# AGI limit is $68,675 (married filing jointly, three or more children; IRS Pub. 596) and
+# California's is $32,901 (FTB 3514 booklet).
+EIC_SCREEN_AGI_CEILING_CENTS = 7_500_000
+_EIC_KEY_RE = re.compile(r"(?:^|[._-])(?:eic|eitc|caleitc|earned_income_credit)(?:[._-]|$)")
+_AGI_KEYS = ("agi", "form_1040.agi", "federal.agi")
+_NET_PROFIT_KEY = "schedule_c.line_31"
+
+
+def _usd(cents: int) -> str:
+    return f"{'-' if cents < 0 else ''}${abs(cents) / 100:,.2f}"
+
+
+EIC_SCREEN_REASONS = ("eic_entry_found", "profit_and_agi_under_ceiling", "neither")
+
+
+def earned_income_credit_screen(conn, tax_year: int) -> dict[str, Any]:
+    """Whether the earned income credit questions are asked, and why.
+
+    ``asked`` holds when the frozen payload or the verified readback names an earned income
+    credit entry (``reason`` ``eic_entry_found``), or when Schedule C line 31 is positive and AGI
+    (read back from the software when present, else line 31 as its proxy) is under
+    ``EIC_SCREEN_AGI_CEILING_CENTS`` (``profit_and_agi_under_ceiling``); otherwise ``neither``.
+    The figures it used and a plain ``basis`` sentence come with it.
+    """
+    from .. import tax_review  # noqa: PLC0415 - heavy; only evaluated for the credit questions
+
+    # A ledger without the optional snapshot table has frozen nothing (readiness treats it the same).
+    frozen_table = tax_profile._table_exists(conn, "tax_filing_snapshots")  # noqa: SLF001
+    snapshot = tax_review._snapshot(conn, tax_year) if frozen_table else None  # noqa: SLF001
+    record = tax_review._latest_record(conn, tax_review.ENTRY_VERIFY_OP, tax_year) or {}  # noqa: SLF001
+    keys: list[str] = []
+    frozen: dict[str, int] = {}
+    for entry in ((snapshot or {}).get("payload") or {}).get("entry_payload") or []:
+        key = str(entry.get("entry_key", ""))
+        keys.append(key)
+        if entry.get("kind") == "amount" and _is_int(entry.get("amount_cents")):
+            frozen[key] = entry["amount_cents"]
+    verify = record.get("verify") or {}
+    keys.extend(str(key) for key in verify.get("matched_keys") or [])
+    for name in ("mismatched", "missing", "extra"):
+        keys.extend(str(item.get("entry_key", "")) for item in verify.get(name) or [])
+    software = {str(key): cents for key, cents in (record.get("software_values") or {}).items() if _is_int(cents)}
+
+    credit_keys = sorted({key for key in keys if _EIC_KEY_RE.search(key.lower())})
+    net = software.get(_NET_PROFIT_KEY, frozen.get(_NET_PROFIT_KEY))
+    agi, agi_source = next(
+        ((source[key], name) for name, source in (("readback", software), ("frozen", frozen)) for key in _AGI_KEYS if key in source),
+        (None, None),
+    )
+    # Without an AGI figure, line 31 is the screening proxy for it; it is never reported as AGI.
+    screened, screened_as = (agi, f"{agi_source}_agi") if agi is not None else (net, "line_31_proxy")
+    profit_under = net is not None and net > 0 and screened is not None and screened < EIC_SCREEN_AGI_CEILING_CENTS
+    reason = "eic_entry_found" if credit_keys else "profit_and_agi_under_ceiling" if profit_under else "neither"
+
+    ceiling = _usd(EIC_SCREEN_AGI_CEILING_CENTS)
+    if credit_keys:
+        basis = f"the return names earned income credit entries ({', '.join(credit_keys)})"
+    elif net is None:
+        where = "no frozen snapshot yet" if snapshot is None else "none in the frozen figures or readback"
+        basis = f"no earned income credit entry and no Schedule C line 31 ({where})"
+    elif net <= 0:
+        basis = f"no earned income credit entry, and Schedule C line 31 is {_usd(net)} (not above $0)"
+    else:
+        relation = "under" if profit_under else "at or above"
+        compared = (
+            f"AGI {'read back from the software' if agi_source == 'readback' else 'in the frozen figures'} is {_usd(agi)}"
+            if agi is not None
+            else f"no AGI is read back yet, and the screening proxy for AGI (line 31) is {_usd(net)}"
+        )
+        basis = f"Schedule C line 31 is {_usd(net)} (above $0); {compared}, {relation} the {ceiling} screening ceiling"
+    return {
+        "asked": reason != "neither",
+        "reason": reason,
+        "basis": basis,
+        "credit_entry_keys": credit_keys,
+        "frozen_snapshot_id": (snapshot or {}).get("id"),
+        "readback_sha256": record.get("readback_sha256"),
+        "line_31_cents": net,
+        "agi_cents": agi,
+        "agi_source": agi_source,
+        "screened_cents": screened,
+        "screened_as": screened_as if screened is not None else None,
+        "ceiling_cents": EIC_SCREEN_AGI_CEILING_CENTS,
+    }
+
+
+def _ledger_signals(conn, tax_year: int, questions: list[dict[str, Any]]) -> set[str]:
+    """Each ``relevant_if`` signal (``questions.LEDGER_SIGNALS``) the given questions name that holds now."""
+    needed = {name for question in questions for name in question.get("relevant_if", ())}
+    held: set[str] = set()
+    if "earned_income_credit_possible" in needed and earned_income_credit_screen(conn, tax_year)["asked"]:
+        held.add("earned_income_credit_possible")
+    if "year_has_ledger_rows" in needed and conn.execute(
+        "SELECT 1 FROM transactions WHERE is_active = 1 AND date >= ? AND date < ? LIMIT 1",
+        (f"{tax_year}-01-01", f"{tax_year + 1}-01-01"),
+    ).fetchone() is not None:
+        held.add("year_has_ledger_rows")
+    return held
 
 
 def _pending_item(question: dict[str, Any], live: dict[str, Any] | None) -> dict[str, Any]:
@@ -279,10 +387,34 @@ def _pending_item(question: dict[str, Any], live: dict[str, Any] | None) -> dict
         "reuse": question["reuse"],
         "evidence_required": question["evidence_required"],
     }
+    if question.get("value_shape"):
+        item["value_shape"] = question["value_shape"]
     if live is not None:
         item["status"] = "needs_reconfirm"
         item["prior_value"] = live["value"]
     return item
+
+
+def _unmet_prerequisites(conn, tax_year: int) -> dict[str, dict[str, str]]:
+    """Each catalog prerequisite (``questions.PREREQUISITES``) that does not hold yet, with the step that meets it."""
+    unmet: dict[str, dict[str, str]] = {}
+    if tax_sources.count_sources(conn, tax_year) == 0:
+        unmet["tax_sources"] = {
+            "reason": f"no institution is recorded for {tax_year} yet",
+            "unblock_command": tax_sources.add_source_command(tax_year),
+        }
+    return unmet
+
+
+def _blocked_item(question: dict[str, Any], prerequisite: str, unmet: dict[str, str]) -> dict[str, Any]:
+    return {
+        "fact_key": question["fact_key"],
+        "section": question["section"],
+        "prompt": question["prompt_plain"],
+        "waiting_on": prerequisite,
+        "reason": unmet["reason"],
+        "unblock_command": unmet["unblock_command"],
+    }
 
 
 def next_questions(
@@ -291,8 +423,16 @@ def next_questions(
     *,
     section: str | None = None,
     limit: int = MAX_QUESTIONS_PER_TURN,
+    return_only: bool = False,
 ) -> dict[str, Any]:
-    """Return the next batch (at most ``limit`` <= 8) of unanswered applicable questions."""
+    """Return the next batch (at most ``limit`` <= 8) of unanswered applicable questions.
+
+    A question whose ``requires`` prerequisite does not hold yet is not asked; it is listed under
+    ``blocked`` with the command that unblocks it, and still counts toward ``remaining``. A question
+    whose ``relevant_if`` ledger signal does not hold is neither asked nor counted. ``return_only``
+    leaves out closeout-only questions (``affects_return: False``): readiness counts only what the
+    return carries.
+    """
     _validate_year(tax_year)
     if section is not None and section not in SECTIONS:
         raise _error(
@@ -307,25 +447,32 @@ def next_questions(
     facts = tax_profile.list_facts(conn, tax_year)
     live = {fact["fact_key"]: fact for fact in facts}
     values = _applies_if_values(facts)
+    unmet = _unmet_prerequisites(conn, tax_year)
 
     section_rank = {name: index for index, name in enumerate(SECTIONS)}
-    applicable = [
+    in_section = [
         question
         for question in QUESTIONS
-        if (section is None or question["section"] == section) and _applies(question, values)
+        if (section is None or question["section"] == section)
+        and not (return_only and question["fact_key"] in CLOSEOUT_ONLY_KEYS)
     ]
+    signals = _ledger_signals(conn, tax_year, in_section)
+    applicable = [question for question in in_section if _applies(question, values, signals)]
     applicable.sort(key=lambda question: section_rank[question["section"]])  # stable: keeps catalog order
 
     pending: list[dict[str, Any]] = []
+    blocked: list[dict[str, Any]] = []
     answered = 0
     for question in applicable:
         fact = live.get(question["fact_key"])
-        if fact is None:
-            pending.append(_pending_item(question, None))
-        elif fact["status"] == "needs_reconfirm":
-            pending.append(_pending_item(question, fact))
-        else:
+        if fact is not None and fact["status"] != "needs_reconfirm":
             answered += 1
+            continue
+        waiting_on = next((name for name in question.get("requires", ()) if name in unmet), None)
+        if waiting_on is not None:
+            blocked.append(_blocked_item(question, waiting_on, unmet[waiting_on]))
+        else:
+            pending.append(_pending_item(question, fact))
 
     batch = pending[:limit]
     grouped: list[dict[str, Any]] = []
@@ -340,13 +487,23 @@ def next_questions(
             )
         grouped[-1]["fact_keys"].append(item["fact_key"])
 
+    if batch:
+        next_command = (
+            f"finance_cli tax intake answer --year {tax_year} --facts '[{{\"fact_key\": \"<key>\", \"value\": <value>}}]'"
+        )
+    elif blocked:
+        next_command = blocked[0]["unblock_command"]
+    else:
+        next_command = None
     return {
         "tax_year": tax_year,
         "pending": batch,
         "sections": grouped,
+        "blocked": blocked,
         "answered": answered,
-        "remaining": len(pending),
-        "done": not pending,
+        "remaining": len(pending) + len(blocked),
+        "done": not pending and not blocked,
+        "next": next_command,
     }
 
 
@@ -355,9 +512,14 @@ def next_questions(
 # ---------------------------------------------------------------------------
 
 
-def _validate_answer_type(question: dict[str, Any], value: Any, *, tax_year: int) -> None:
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _validate_answer_type(question: dict[str, Any], value: Any, *, tax_year: int) -> Any:
+    """Raise unless ``value`` fits the question's ``answer_type``; return the value to store."""
     fact_key = question["fact_key"]
     answer_type = question["answer_type"]
+    options = [option["value"] for option in question["options"]]
     next_command = _intake_next_command(tax_year)
 
     def fail(expectation: str) -> ValidationError:
@@ -366,24 +528,55 @@ def _validate_answer_type(question: dict[str, Any], value: Any, *, tax_year: int
     if answer_type == "bool":
         ok = isinstance(value, bool)
     elif answer_type == "enum":
-        allowed = [option["value"] for option in question["options"]]
-        if value not in allowed or isinstance(value, bool):
-            raise fail(f"one of {', '.join(map(str, allowed))}")
-        return
+        if value not in options or isinstance(value, bool):
+            raise fail(f"one of {', '.join(map(str, options))}")
+        return value
     elif answer_type in ("int_cents", "int"):
-        ok = _is_int(value) and value >= 0
+        ceiling = question.get("max")
+        if not _is_int(value) or value < 0 or (ceiling is not None and value > ceiling):
+            raise fail(f"a whole number from 0 to {ceiling}" if ceiling is not None else f"a {answer_type} value")
+        return value
     elif answer_type == "bp":
         ok = _is_int(value) and 0 <= value <= 10000
     elif answer_type == "text":
-        ok = isinstance(value, str) and bool(value.strip())
+        if not isinstance(value, str) or not value.strip():
+            raise fail("a text value")
+        # A text answer matching a named option is that explicit answer, not free text.
+        return next((option for option in options if value.strip().lower() == option), value)
     elif answer_type == "list":
-        ok = isinstance(value, list)
+        if not isinstance(value, list):
+            raise fail("a list value")
+        if options:
+            exclusive = [option["value"] for option in question["options"] if option.get("exclusive")]
+            if (
+                not value
+                or any(item not in options or isinstance(item, bool) for item in value)
+                or len(set(value)) != len(value)
+                or (len(value) > 1 and any(item in exclusive for item in value))
+            ):
+                rule = f"; {' or '.join(exclusive)} must be the only value" if exclusive else ""
+                raise fail(f"a non-empty list of distinct values from {', '.join(options)}{rule}")
+        return value
     elif answer_type == "object":
         ok = isinstance(value, dict)
+    elif answer_type == "date":
+        year_end = date(tax_year, 12, 31)
+        try:
+            parsed = date.fromisoformat(value) if isinstance(value, str) and _ISO_DATE_RE.fullmatch(value) else None
+        except ValueError:
+            parsed = None
+        if parsed is None or parsed > year_end:
+            raise fail(f"a date YYYY-MM-DD on or before {year_end.isoformat()}")
+        return value
+    elif answer_type == "year":
+        if not _is_int(value) or not 1900 <= value <= tax_year:
+            raise fail(f"a four-digit year from 1900 to {tax_year}")
+        return value
     else:  # pragma: no cover - catalog is static data
         raise ValueError(f"unknown answer_type {answer_type!r}")
     if not ok:
         raise fail(f"a {answer_type} value")
+    return value
 
 
 def _is_attested(value: Any, status: str, evidence: Any) -> bool:
@@ -429,6 +622,11 @@ def _validate_item(
     value = item.get("value")
     evidence = item.get("evidence")
     valueless = status in _VALUELESS_STATUSES
+    # The answer and its quote are the taxpayer's own words: a printed command's placeholder is neither.
+    if isinstance(value, str):
+        reject_placeholder(value, flag=f"{fact_key} value")
+    if isinstance(evidence, dict):
+        reject_placeholder(evidence.get("quote"), flag=f"{fact_key} evidence quote")
 
     question = QUESTIONS_BY_KEY.get(fact_key)
     is_policy = fact_key.startswith(EXPENSE_POLICY_PREFIX)
@@ -447,13 +645,13 @@ def _validate_item(
         elif fact_key == INCOME_MATCHERS_KEY:
             normalized = validate_income_matchers(value)
         elif question is not None:
-            _validate_answer_type(question, value, tax_year=tax_year)
+            normalized = _validate_answer_type(question, value, tax_year=tax_year)
         if question is not None and question["evidence_required"] == "attest" and not _is_attested(value, status, evidence):
+            attested = json.dumps([{"fact_key": fact_key, "value": normalized, "status": "attested"}], separators=(",", ":"))
             raise _error(
                 f"{fact_key} requires attestation: answer with status 'attested' or evidence {{\"attested\": true}}",
                 next_command=(
-                    f"finance_cli tax intake answer --year {tax_year} "
-                    f"--facts '[{{\"fact_key\":\"{fact_key}\",\"value\":true,\"status\":\"attested\"}}]' "
+                    f"finance_cli tax intake answer --year {tax_year} --facts {shlex.quote(attested)} "
                     "--commit --reason <reason>"
                 ),
                 error_code="attestation_required",
@@ -482,7 +680,12 @@ def answer_questions(
     reason: str | None = None,
     source: str = "user",
 ) -> dict[str, Any]:
-    """Validate answers; write them atomically only on ``commit`` and only when none is rejected."""
+    """Validate answers; write them atomically only on ``commit`` and only when none is rejected.
+
+    The batch is all or nothing: when any fact is rejected nothing is written, and a commit returns
+    the same preview payload (``dry_run``/``saved`` false, ``commit_blocked`` true) so the caller can
+    report it as not saved.
+    """
     _validate_year(tax_year)
     if not isinstance(facts_input, list):
         raise _error(
@@ -531,7 +734,7 @@ def answer_questions(
     )
     base_extra: dict[str, Any] = {"tax_year": tax_year, "rejected": rejected, "reason": reason}
 
-    if not commit:
+    if not commit or rejected:
         commit_command = (
             f"finance_cli tax intake answer --year {tax_year} --facts '{json.dumps(facts_input, separators=(',', ':'))}' "
             "--commit --reason <reason>"
@@ -542,19 +745,8 @@ def answer_questions(
             plan_hash=plan.hash,
             batch_id=None,
             backup_path=None,
-            next_command=_intake_next_command(tax_year) if rejected else commit_command,
+            next_command=rejected[0]["next_command"] if rejected else commit_command,
             extra={**base_extra, "would_write": valid, "commit_blocked": bool(rejected), "side_effects": []},
-        )
-
-    if rejected:
-        return canonical_mutation_envelope(
-            dry_run=False,
-            would_change=0,
-            plan_hash=plan.hash,
-            batch_id=None,
-            backup_path=None,
-            next_command=rejected[0]["next_command"],
-            extra={**base_extra, "written": [], "side_effects": []},
         )
 
     answered_at = _now()
@@ -600,6 +792,121 @@ def answer_questions(
         next_command=_intake_next_command(tax_year),
         extra={**base_extra, "written": written, "side_effects": ["tax_profile"] if written else []},
     )
+
+
+# ---------------------------------------------------------------------------
+# Reviewer view
+# ---------------------------------------------------------------------------
+
+ATTESTATION_STATEMENT = (
+    "These are the taxpayer's own answers from intake. 'attested' means the taxpayer affirmed the answer; "
+    "it is not verification. Check each against documents, or record it as unverified, before relying on it."
+)
+
+
+def _answer_note(question: dict[str, Any], value: Any, tax_year: int) -> str | None:
+    if question["answer_type"] == "date" and isinstance(value, str) and _ISO_DATE_RE.fullmatch(value):
+        born = date.fromisoformat(value)
+        age = tax_year - born.year
+        return f"age {age} on {tax_year}-12-31"
+    if question["answer_type"] == "year" and _is_int(value):
+        return f"line H {'checked' if value == tax_year else 'not checked'} for {tax_year}"
+    return None
+
+
+def review_facts(conn, tax_year: int) -> dict[str, Any]:
+    """The taxpayer answers each reviewer check relies on, with who gave each and when.
+
+    Lists every catalog question tagged with ``review_checks`` that applies now or was answered,
+    so ``tax review plan`` shows the reviewer the answer, its status, its source and its time,
+    or the command that asks it. None of it is verification.
+    """
+    facts = tax_profile.list_facts(conn, tax_year)
+    live = {fact["fact_key"]: fact for fact in facts}
+    values = _applies_if_values(facts)
+    screen: dict[str, Any] = {
+        **earned_income_credit_screen(conn, tax_year),
+        "review_checks": sorted(
+            {check for question in QUESTIONS if "earned_income_credit_possible" in question.get("relevant_if", ()) for check in question.get("review_checks", ())}
+        ),
+    }
+    signals = {"earned_income_credit_possible"} if screen["asked"] else set()
+    credit_facts = [
+        live.get(question["fact_key"])
+        for question in QUESTIONS
+        if "earned_income_credit_possible" in question.get("relevant_if", ()) and _applies(question, values, signals)
+    ]
+    answered = [fact for fact in credit_facts if fact is not None and fact["status"] != "needs_reconfirm"]
+    screen["questions_applicable"] = len(credit_facts)
+    screen["questions_answered"] = len(answered)
+    screen["questions_attested"] = sum(1 for fact in answered if fact["status"] == "attested")
+    screen["section_command"] = (
+        f"finance_cli tax intake next --year {tax_year} --section credits" if len(answered) < len(credit_facts) else None
+    )
+    rows: list[dict[str, Any]] = []
+    for index, question in enumerate(QUESTIONS):
+        checks = question.get("review_checks") or []
+        fact = live.get(question["fact_key"])
+        if not checks or (fact is None and not _applies(question, values, signals)):
+            continue
+        row: dict[str, Any] = {
+            "fact_key": question["fact_key"],
+            "review_checks": list(checks),
+            "question": question["prompt_plain"],
+            "form_line": question.get("form_line"),
+            "status": fact["status"] if fact else "unanswered",
+            "value": fact["value"] if fact else None,
+            "given_by": fact["source"] if fact else None,
+            "given_at": (fact.get("answered_at") or fact.get("created_at")) if fact else None,
+            "verified": False,
+            "note": _answer_note(question, fact["value"], tax_year) if fact else None,
+            "ask_command": None,
+            "_rank": (checks[0], index),
+        }
+        if fact is None or fact["status"] == "needs_reconfirm":
+            row["ask_command"] = f"finance_cli tax intake next --year {tax_year} --section {question['section']}"
+        rows.append(row)
+    rows.sort(key=lambda row: row.pop("_rank"))
+    return {"statement": ATTESTATION_STATEMENT, "earned_income_credit_screen": screen, "facts": rows}
+
+
+_STATUS_WORDS = {
+    "attested": "attested",
+    "asserted": "answered (not attested)",
+    "derived": "derived from other answers",
+    "unknown": "answered 'unknown'",
+    "declined": "declined to answer",
+    "needs_reconfirm": "carried from last year, not yet reconfirmed",
+}
+
+
+def review_fact_lines(data: dict[str, Any]) -> list[str]:
+    """Readable lines for :func:`review_facts` (the work order's taxpayer-answer section)."""
+    screen = data["earned_income_credit_screen"]
+    applicable, answered, attested = screen["questions_applicable"], screen["questions_answered"], screen["questions_attested"]
+    if not screen["asked"]:
+        progress = ""
+    elif screen["section_command"]:
+        progress = f" {answered} of {applicable} answered; ask: {screen['section_command']}"
+    elif attested == applicable:
+        progress = f" All {applicable} answered (attested)."
+    else:
+        progress = f" All {applicable} answered ({attested} attested)."
+    lines = [
+        f"Taxpayer answers (statements, not verification): {data['statement']}",
+        f"  {'/'.join(screen['review_checks'])} earned income credit questions: {'asked' if screen['asked'] else 'not asked'} "
+        f"(reason: {screen['reason']}): {screen['basis']}.{progress}",
+    ]
+    for row in data["facts"]:
+        head = f"  {'/'.join(row['review_checks'])} {row['fact_key']}" + (f" [{row['form_line']}]" if row["form_line"] else "")
+        if row["status"] == "unanswered":
+            lines.append(f"{head}: not answered; ask: {row['ask_command']}")
+            continue
+        value = "" if row["value"] is None else " = " + json.dumps(row["value"], ensure_ascii=False)
+        value += f" ({row['note']})" if row["note"] else ""
+        line = f"{head}{value}; {_STATUS_WORDS.get(row['status'], row['status'])} by {row['given_by']} at {row['given_at']}"
+        lines.append(line + (f"; reconfirm: {row['ask_command']}" if row["ask_command"] else ""))
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -760,13 +1067,43 @@ def _year_arg(args) -> int:
     return default_prep_year() if year is None else _validate_year(year)
 
 
+_UNFILLED_PLACEHOLDER_RE = re.compile(r"<[^<>\"]*>")
+
+
+def _unfilled_placeholder(raw: str, *, flag: str, next_command: str) -> ValidationError | None:
+    """A printed command's ``<…>`` left in place of a JSON value: name the field it sits in, not a JSON column."""
+    match = _UNFILLED_PLACEHOLDER_RE.search(raw)
+    if match is None:
+        return None
+    before = raw[: match.start()]
+    keys = re.findall(r'"fact_key"\s*:\s*"([^"]+)"', before)
+    field = re.findall(r'"([^"]+)"\s*:\s*$', before)
+    where = " ".join(part for part in (keys[-1] if keys else None, field[-1] if field else None) if part)
+    shown = f"{flag} {(where + ' ') if where else ''}{match.group(0)!r} is the placeholder from a printed command"
+    choices = match.group(0)[1:-1].split("|")
+    hint = f" ({' or '.join(choices)})" if len(choices) > 1 else ""
+    exc = ValidationError(
+        f"{shown}; replace it with the user's own answer{hint}.",
+        error_code="placeholder_text",
+        next_steps=[next_command],
+        context={"flag": flag, "fact_key": keys[-1] if keys else None, "field": field[-1] if field else None},
+    )
+    exc.next_command = next_command  # type: ignore[attr-defined]
+    return exc
+
+
 def _parse_json_arg(raw: Any, *, flag: str, next_command: str) -> Any:
     if not isinstance(raw, str):
         return raw
+    # An unfilled placeholder is reported as one before any JSON column error.
+    placeholder = _unfilled_placeholder(raw, flag=flag, next_command=next_command)
     try:
-        return json.loads(raw)
+        parsed = json.loads(raw)
     except json.JSONDecodeError as exc:
+        if placeholder is not None:
+            raise placeholder from exc
         raise _error(f"{flag} is not valid JSON: {exc}", next_command=next_command, error_code="invalid_json") from exc
+    return parsed
 
 
 def _mutation_result(data: dict[str, Any], *, label: str, summary: dict[str, Any], detail: str) -> dict[str, Any]:
@@ -785,10 +1122,44 @@ def _mutation_result(data: dict[str, Any], *, label: str, summary: dict[str, Any
     return result
 
 
+def _intake_answer_report(year: int, data: dict[str, Any], *, commit: bool, submitted: int) -> str:
+    label = f"tax intake answer TY{year}"
+    rejected = data["rejected"]
+    next_line = f"Next: {data['next']}" if data.get("next") else None
+    if not rejected:
+        if commit:
+            head = f"{label}: committed, {len(data['written'])} fact(s) written."
+        else:
+            head = f"{label}: preview, {len(data['would_write'])} fact(s) would be written; no changes written."
+        return "\n".join(line for line in (head, next_line) if line)
+    valid = len(data["would_write"])
+    if commit:
+        head = (
+            f"{label}: not saved. {len(rejected)} of {submitted} fact(s) rejected; the batch is written all or "
+            f"nothing, so none of the {valid} valid fact(s) were written."
+        )
+    else:
+        head = (
+            f"{label}: preview, {len(rejected)} of {submitted} fact(s) rejected; a commit would write nothing "
+            f"until every fact passes ({valid} valid). No changes written."
+        )
+    lines = [head, "Rejected:"]
+    for entry in rejected:
+        lines.append(f"- {entry['fact_key'] or '(fact without a fact_key)'}: {entry['reason']}")
+        lines.append(f"    fix: {entry['next_command']}")
+    lines.append("Correct or remove the rejected fact(s) in --facts, then run the command again.")
+    if next_line:
+        lines.append(next_line)
+    return "\n".join(lines)
+
+
 def _intake_next_report(year: int, data: dict[str, Any]) -> str:
+    blocked = data["blocked"]
     lines = [
         f"tax intake next TY{year}: {len(data['pending'])} question(s) this turn, "
-        f"{data['remaining']} remaining, {data['answered']} answered"
+        f"{data['remaining']} remaining"
+        + (f" ({len(blocked)} waiting on an earlier step)" if blocked else "")
+        + f", {data['answered']} answered"
         + (" (done)" if data["done"] else "")
     ]
     section = None
@@ -799,13 +1170,22 @@ def _intake_next_report(year: int, data: dict[str, Any]) -> str:
         lines.append(f"- {item['fact_key']} ({item['answer_type']}): {item['prompt']}")
         if item.get("status") == "needs_reconfirm":
             lines.append(f"    reconfirm; current answer: {json.dumps(item.get('prior_value'))}")
+        if item.get("value_shape"):
+            lines.append(f"    value: {item['value_shape']}")
         if item["options"]:
-            lines.append("    options: " + ", ".join(f"{option['value']} ({option['label']})" for option in item["options"]))
+            label = {"text": "or answer", "list": "choose from"}.get(item["answer_type"], "options")
+            lines.append(f"    {label}: " + ", ".join(f"{option['value']} ({option['label']})" for option in item["options"]))
+        if item["evidence_required"] == "attest":
+            lines.append('    your own statement: answer with "status": "attested"')
+    if blocked:
+        lines.append("\nAsked later, once the step that unblocks it is done:")
+        for item in blocked:
+            lines.append(f"- {item['fact_key']}: {item['prompt']}")
+            lines.append(f"    waiting because {item['reason']}; unblock: {item['unblock_command']}")
     if data["pending"]:
-        lines.append(
-            f"\nAnswer: finance_cli tax intake answer --year {year} "
-            "--facts '[{\"fact_key\": \"<key>\", \"value\": <value>}]'"
-        )
+        lines.append(f"\nAnswer: {data['next']}")
+    elif data["next"]:
+        lines.append(f"\nNext: {data['next']}")
     return "\n".join(lines)
 
 
@@ -846,13 +1226,22 @@ def handle_intake_answer(args, conn) -> dict[str, Any]:
     if not commit and raw is None and getattr(args, "year", None) is None and not data["rejected"]:
         data["commit_command"] = data["next"]
         data["next"] = "finance_cli tax intake answer --commit"
-    count = len(data["written"]) if commit else len(data["would_write"])
-    return _mutation_result(
-        data,
-        label=f"tax intake answer TY{year}",
-        summary={"written": len(data["written"]) if commit else 0, "rejected": len(data["rejected"])},
-        detail=f"{count} fact(s) {'written' if commit else 'would be written'}, {len(data['rejected'])} rejected",
-    )
+    rejected = data["rejected"]
+    written = 0 if data["dry_run"] else len(data["written"])
+    result: dict[str, Any] = {
+        "data": data,
+        "summary": {
+            "dry_run": data["dry_run"],
+            "would_change": data["would_change"],
+            "written": written,
+            "rejected": len(rejected),
+        },
+        "cli_report": _intake_answer_report(year, data, commit=commit, submitted=len(facts)),
+    }
+    if rejected:
+        # A rejected fact blocks the whole batch: a commit saved nothing; a preview carries the rejections.
+        result["status"] = "not_saved" if commit else "partial_error"
+    return result
 
 
 def handle_intake_rollover(args, conn) -> dict[str, Any]:
@@ -1028,7 +1417,7 @@ def handle_profile_set(args, conn) -> dict[str, Any]:
             plan_hash=plan.hash,
             batch_id=None,
             backup_path=None,
-            next_command=f"finance_cli tax profile set --year {year} {key} <value> --commit --reason <reason>",
+            next_command=_profile_set_commit_command(args, year, key, raw_value, status),
             extra={**extra, "would_write": [entry], "side_effects": []},
         )
         return _mutation_result(data, label=f"tax profile set TY{year} {key}", summary={}, detail="1 fact would be written")
@@ -1066,3 +1455,16 @@ def handle_profile_set(args, conn) -> dict[str, Any]:
         extra={**extra, "written": [_public_fact(fact)], "side_effects": ["tax_profile"]},
     )
     return _mutation_result(data, label=f"tax profile set TY{year} {key}", summary={}, detail="1 fact written")
+
+
+def _profile_set_commit_command(args, year: int, key: str, raw_value: str | None, status: str) -> str:
+    """The `tax profile set` the user ran, in their own syntax and with their own value, made a commit."""
+    argv = ["finance_cli", "tax", "profile", "set", "--year", str(year)]
+    argv += ["--fact-key", key] if getattr(args, "fact_key", None) is not None else [key]
+    if raw_value is not None:
+        argv += ["--value", raw_value] if getattr(args, "value_opt", None) is not None else [raw_value]
+    if status != "asserted":
+        argv += ["--status", status]
+    if getattr(args, "evidence", None) is not None:
+        argv += ["--evidence", args.evidence]
+    return f"{shlex.join(argv)} --commit --reason <reason>"

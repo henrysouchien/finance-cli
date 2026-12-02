@@ -8,7 +8,8 @@ import sqlite3
 from typing import Any
 import uuid
 
-from .advisory.tax_tables import default_prep_year, load_year
+from .advisory.tax_tables import load_year
+from .commands.common import default_prep_year
 from .ledger_guard import write_counts
 
 _YEAR_RE = re.compile(r"^\d{4}$")

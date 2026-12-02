@@ -732,3 +732,31 @@ def test_mcp_txn_set_use_type_previews_then_commits(db_path: Path) -> None:
             "SELECT surface FROM ledger_batches WHERE id = ?", (committed["data"]["batch_id"],)
         ).fetchone()["surface"]
     assert surface == "mcp"
+
+
+def test_range_edit_changes_exactly_the_rows_txn_list_shows(db_path: Path, capsys) -> None:
+    with connect(db_path) as conn:
+        _txn(conn, "spend-1", date="2025-01-05")
+        _txn(conn, "spend-2", date="2025-01-06", description="OFFICE FIBER")
+        _txn(conn, "card-payment", date="2025-01-07", amount_cents=800_00, category="Payments & Transfers")
+        conn.execute("UPDATE transactions SET is_payment = 1 WHERE id = 'card-payment'")
+        conn.commit()
+    window = ["--from", "2025-01-01", "--to", "2025-12-31"]
+
+    listed = _run(["txn", "list", *window, "--use-type", "NULL"], capsys)["data"]["transactions"]
+    preview = _run(
+        ["txn", "set-use-type", *window, "--current", "NULL", "--use-type", "Business", "--reason", "all business"],
+        capsys,
+    )
+
+    assert {row["id"] for row in listed} == {"spend-1", "spend-2"}
+    assert preview["data"]["matched"] == preview["data"]["would_change"] == 2
+    assert preview["cli_report"].startswith("[PREVIEW] use_type edit: 2 matched, 2 would change")
+    _run(
+        [
+            "txn", "set-use-type", *window, "--current", "NULL", "--use-type", "Business", "--reason", "all business",
+            "--commit", "--expect-plan", preview["data"]["plan_hash"],
+        ],
+        capsys,
+    )
+    assert _use_types(db_path) == {"spend-1": "Business", "spend-2": "Business", "card-payment": None}

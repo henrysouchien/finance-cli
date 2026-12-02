@@ -394,3 +394,42 @@ def test_bare_mutating_leaves_preview_without_writes(db_path, capsys):
         assert result["next"] == f"finance_cli tax adjustments {leaf} --commit"
     with connect(db_path) as conn:
         assert _count(conn) == 0
+
+
+def test_answered_health_premium_leads_to_a_labelled_approved_adjustment(db_path, capsys):
+    import shlex
+
+    from finance_cli import tax_bridge, tax_readiness
+
+    with connect(db_path) as conn:
+        tax_profile.set_fact(conn, YEAR, "health.premiums_paid",
+                             {"annual_cents": 614_400, "tie": {"attested": True}}, source="user")
+        conn.commit()
+        finding = next(b for b in tax_readiness.aggregate_readiness(conn, YEAR)["blockers"]
+                       if b["kind"] == "fact_without_adjustment")
+    propose = finding["next_command"]
+    assert propose == (f"finance_cli tax adjustments propose --year {YEAR} --form 'Schedule 1' --line 17 "
+                       "--amount-cents 614400 --kind attested_item --fact-key health.premiums_paid")
+    assert "Schedule 1 line 17 (self-employed health insurance)" in finding["detail"]
+
+    # The preview names no id: the id is assigned when the proposal is saved.
+    assert main([*shlex.split(propose)[1:], "--format", "json"]) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["data"]["adjustment"]["id"] is None
+    assert "the id is assigned when it is saved" in preview["cli_report"]
+    assert main([*shlex.split(preview["data"]["commit_command"].replace("<reason>", "'premiums from my plan'"))[1:],
+                 "--format", "json"]) == 0
+    committed = json.loads(capsys.readouterr().out)
+    adjustment_id = committed["data"]["adjustment"]["id"]
+    assert committed["data"]["next"] == f"finance_cli tax adjustments approve --year {YEAR} --id {adjustment_id}"
+    assert main([*shlex.split(committed["data"]["next"])[1:], "--format", "cli"]) == 0
+    assert (f"Next: finance_cli tax adjustments approve --year {YEAR} --id {adjustment_id} --commit --reason <reason>"
+            in capsys.readouterr().out)
+    assert main([*shlex.split(committed["data"]["next"])[1:], "--commit", "--reason", "user approves",
+                 "--format", "json"]) == 0
+    capsys.readouterr()
+    with connect(db_path) as conn:
+        assert not [b for b in tax_readiness.aggregate_readiness(conn, YEAR)["blockers"] if "adjustment" in b["kind"]]
+        payload = tax_bridge.build_filing_export(conn, YEAR)
+    [row] = [r for r in tax_bridge.filing_entry_rows(payload) if r["key"] == f"adjustment.{adjustment_id}"]
+    assert row["label"] == "Schedule 1 line 17: self-employed health insurance"

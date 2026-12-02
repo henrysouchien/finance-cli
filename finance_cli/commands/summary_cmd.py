@@ -8,6 +8,7 @@ from typing import Any
 
 from ..debt_calculator import compute_dashboard, load_debt_cards
 from ..models import cents_to_dollars
+from ..spending_analysis import essential_monthly_cents
 from ..subscriptions import subscription_burn
 from .common import (
     attach_explain,
@@ -326,9 +327,15 @@ def handle_summary(args, conn: sqlite3.Connection) -> dict[str, Any]:
         annual_income = income_30d * 12
         debt_to_income = balances["liability_cents"] / annual_income
 
+    # Months of essentials (`spending_analysis.essential_monthly_cents`), the one emergency-fund definition.
+    essential_monthly = essential_monthly_cents(
+        conn,
+        as_of=today,
+        use_type={"personal": "Personal", "business": "Business"}.get(view),
+    )
     emergency_fund_months = None
-    if expense_30d > 0:
-        emergency_fund_months = balances["liquid_cash_cents"] / expense_30d
+    if essential_monthly > 0:
+        emergency_fund_months = balances["liquid_cash_cents"] / essential_monthly
 
     fixed_obligations_cents = recurring_cents + debt_min_cents + subs_cents
 

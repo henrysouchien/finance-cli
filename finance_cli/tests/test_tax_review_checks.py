@@ -14,6 +14,7 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from finance_cli import tax_payments, tax_profile, tax_review
+from finance_cli.tests._tax_review_fixtures import agency_record, synthetic_snapshots_match_the_books
 from finance_cli.db import connect, initialize_database
 from finance_cli.exceptions import ValidationError
 
@@ -39,6 +40,7 @@ def conn(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("FINANCE_CLI_DB", str(path))
     monkeypatch.setenv("FINANCE_CLI_DISABLE_DOTENV", "1")
     initialize_database(path)
+    synthetic_snapshots_match_the_books(monkeypatch)
     monkeypatch.setattr(tax_review, "_utc_now", lambda: FROZEN_NOW)
     monkeypatch.setattr(tax_review, "_readiness_blockers", lambda _conn, _year: ([], None))
     with connect(path) as db:
@@ -187,8 +189,18 @@ def _golden() -> dict[str, Any]:
     return _verdict({"sha256": "sha256:" + "1" * 64}, "sha256:" + "2" * 64)
 
 
+def _request_review(conn) -> None:
+    """`tax review plan --commit`: the review request a verdict answers (reused while one is open)."""
+    try:
+        tax_review.handle_review_plan(_ns(commit=True, reason="request review"), conn)
+    except ValidationError as exc:
+        if exc.error_code != "snapshot_required":
+            raise
+
+
 def _submit(conn, tmp_path: Path, verdict: dict[str, Any], *, commit: bool = True, **extra: Any) -> dict[str, Any]:
     path = _write(tmp_path, "verdict.json", verdict)
+    _request_review(conn)
     return tax_review.handle_review_submit(_ns(commit=commit, reason="submit verdict" if commit else None, file=path, **extra), conn)
 
 
@@ -456,19 +468,22 @@ def test_submit_previews_by_default_and_writes_nothing(conn, tmp_path: Path) -> 
     snapshot = _freeze(conn)
     readback_sha = _verify(conn, tmp_path)["data"]["readback_sha256"]
     _packet(conn)
+    _request_review(conn)
     batches = _count(conn, "ledger_batches")
-    result = _submit(conn, tmp_path, _verdict(snapshot, readback_sha), commit=False)
+    result = tax_review.handle_review_submit(_ns(file=_write(tmp_path, "verdict.json", _verdict(snapshot, readback_sha))), conn)
     data = result["data"]
     assert data["dry_run"] is True and data["batch_id"] is None and data["side_effects"] == []
     assert data["verdict"] == "GO" and data["target_state"] == "REVIEWED"
     assert [check["id"] for check in data["checks"]] == ALL_D
-    assert _count(conn, "tax_reviews") == 0 and _count(conn, "tax_review_items") == 0
+    assert "This verdict answers review request trv_" in result["cli_report"]
+    assert [row["state"] for row in conn.execute("SELECT state FROM tax_reviews")] == ["REVIEW_REQUESTED"] and _count(conn, "tax_review_items") == 0
     assert _count(conn, "ledger_batches") == batches
 
 
 def test_submit_without_file_is_an_empty_preview(conn) -> None:
     result = tax_review.handle_review_submit(_ns(command_name="tax.review.submit"), conn)
-    assert result["data"]["next"] == "finance_cli tax review submit --year 2025 --commit"
+    assert result["data"]["next"] == "finance_cli tax review submit --year 2025 --file <verdict.json> --commit"
+    assert "--file <verdict.json> --commit --reason <reason>" in result["cli_report"]
     assert result["data"]["would_change"] == 0 and result["data"]["side_effects"] == []
 
 
@@ -481,6 +496,11 @@ def test_submit_rejects_invalid_files_and_stale_hashes(conn, tmp_path: Path) -> 
     bad = tmp_path / "bad.json"
     bad.write_text("{not json", encoding="utf-8")
     assert _error(lambda: tax_review.handle_review_submit(_ns(file=str(bad)), conn)).error_code == "invalid_verdict_file"
+
+    # A verdict answers the open review request for the current snapshot: none yet, so run `tax review plan` first.
+    path = _write(tmp_path, "verdict.json", _verdict(snapshot, readback_sha))
+    err = _error(lambda: tax_review.handle_review_submit(_ns(file=path), conn))
+    assert err.error_code == "no_review_request" and err.next_steps[0].startswith("finance_cli tax review plan --year 2025 --author-run <author run id>")
 
     invalid = _verdict(snapshot, readback_sha, verdict="NO_GO")
     err = _error(lambda: _submit(conn, tmp_path, invalid, commit=False))
@@ -495,7 +515,7 @@ def test_submit_rejects_invalid_files_and_stale_hashes(conn, tmp_path: Path) -> 
     other_readback = _verdict(snapshot, "sha256:" + "8" * 64)
     assert _error(lambda: _submit(conn, tmp_path, other_readback, commit=False)).error_code == "readback_mismatch"
     assert _error(lambda: _submit(conn, tmp_path, _verdict(snapshot, readback_sha), distinctness="bogus", commit=False)).error_code == "invalid_distinctness"
-    assert _count(conn, "tax_reviews") == 0
+    assert [row["state"] for row in conn.execute("SELECT state FROM tax_reviews")] == ["REVIEW_REQUESTED"]
 
 
 def test_not_performed_required_check_opens_a_blocker_item_and_blocks_g1(conn, tmp_path: Path) -> None:
@@ -563,6 +583,187 @@ def test_review_plan_work_order_lists_state_checklist_for_ny_and_not_supported_o
     order = tax_review.handle_review_plan(_ns(), conn)["data"]["work_order"]
     a5 = next(check for check in order["agent_checks"] if check["id"] == "A5")
     assert a5["inputs"]["state_checklist"] == {"jurisdiction": "CA", "status": "not_supported"}
+    assert "the CA state return (no CA state checklist ships; no product check reviews it)" in order["outside_deterministic_checks"]
+    assert "credits and eligibility for them (e.g. the earned income credit)" in order["outside_deterministic_checks"]
+
+
+def test_review_plan_work_order_shows_taxpayer_answers_as_statements_not_verification(conn) -> None:
+    from finance_cli import tax_intake
+
+    _freeze(conn)  # Schedule C net profit $40,000: the earned income credit questions apply
+    tax_intake.answer_questions(
+        conn,
+        YEAR,
+        [
+            {"fact_key": "identity.filing_status", "value": "single"},
+            {"fact_key": "credits.date_of_birth", "value": "1990-04-02", "status": "attested"},
+            {"fact_key": "prior_year.carryovers", "value": ["none"], "status": "attested"},
+        ],
+        commit=True,
+        reason="intake",
+    )
+    result = tax_review.handle_review_plan(_ns(), conn)
+    order = result["data"]["work_order"]
+    inputs = {check["id"]: check["inputs"].get("taxpayer_answers") for check in order["agent_checks"]}
+    assert {"identity.filing_status", "credits.date_of_birth", "credits.investment_income_cents"} <= set(inputs["A2"])
+    assert {"identity.prior_year_folder", "prior_year.return_filed", "prior_year.carryovers"} <= set(inputs["A6"])
+    assert "business.naics" in inputs["A8"]
+    assert inputs["A3"] is None
+    rows = {row["fact_key"]: row for row in order["taxpayer_answers"]["facts"]}
+    assert (rows["credits.date_of_birth"]["status"], rows["credits.date_of_birth"]["given_by"], rows["credits.date_of_birth"]["verified"]) == ("attested", "user", False)
+    assert rows["prior_year.carryovers"]["value"] == ["none"]
+    report = result["cli_report"]
+    assert "Taxpayer answers (statements, not verification):" in report
+    assert "it is not verification" in report
+    assert '  A2 credits.date_of_birth = "1990-04-02" (age 35 on 2025-12-31); attested by user at ' in report
+    assert '  A6 prior_year.carryovers = ["none"]; attested by user at ' in report
+    assert "  A6 prior_year.return_filed: not answered; ask: finance_cli tax intake next --year 2025 --section prior_year" in report
+
+
+def test_review_plan_says_whether_the_credit_questions_were_asked_and_why(conn) -> None:
+    def a2_screen() -> tuple[dict[str, Any], str]:
+        result = tax_review.handle_review_plan(_ns(), conn)
+        a2 = next(check for check in result["data"]["work_order"]["agent_checks"] if check["id"] == "A2")
+        assert a2["inputs"]["earned_income_credit_screen"] == result["data"]["work_order"]["taxpayer_answers"]["earned_income_credit_screen"]
+        return a2["inputs"]["earned_income_credit_screen"], result["cli_report"]
+
+    # No frozen snapshot: not asked, and the credits section never appears.
+    screen, report = a2_screen()
+    assert (screen["asked"], screen["reason"], screen["frozen_snapshot_id"]) == (False, "neither", None)
+    assert "  A2 earned income credit questions: not asked (reason: neither): no earned income credit entry and no Schedule C line 31 (no frozen snapshot yet)." in report
+    assert not [row for row in tax_review.handle_review_plan(_ns(), conn)["data"]["work_order"]["taxpayer_answers"]["facts"] if row["fact_key"].startswith("credits.")]
+
+    _freeze(conn)  # line 31 $40,000, no AGI captured
+    screen, report = a2_screen()
+    assert (screen["asked"], screen["reason"], screen["line_31_cents"]) == (True, "profit_and_agi_under_ceiling", 4_000_000)
+    assert (screen["agi_cents"], screen["agi_source"], screen["screened_cents"], screen["screened_as"]) == (None, None, 4_000_000, "line_31_proxy")
+    assert (
+        "  A2 earned income credit questions: asked (reason: profit_and_agi_under_ceiling): Schedule C line 31 is $40,000.00 (above $0); "
+        "no AGI is read back yet, and the screening proxy for AGI (line 31) is $40,000.00, under the $75,000.00 screening ceiling. "
+        "0 of 10 answered; ask: finance_cli tax intake next --year 2025 --section credits"
+    ) in report
+
+    _freeze(conn, _payload(entries=[_entry("schedule_c.line_31", 9_000_000), _entry("election.eic.claim", 0, kind="election", choice="yes")]), version=2)
+    screen, report = a2_screen()
+    assert (screen["asked"], screen["reason"], screen["credit_entry_keys"]) == (True, "eic_entry_found", ["election.eic.claim"])
+    assert "  A2 earned income credit questions: asked (reason: eic_entry_found): the return names earned income credit entries (election.eic.claim)." in report
+
+    _freeze(conn, _payload(entries=[_entry("schedule_c.line_31", 9_000_000)]), version=3)
+    screen, report = a2_screen()
+    assert (screen["asked"], screen["reason"]) == (False, "neither")
+    assert "(line 31) is $90,000.00, at or above the $75,000.00 screening ceiling" in screen["basis"]
+
+
+CREDIT_ANSWERS = [
+    ("credits.date_of_birth", "1991-05-02"),
+    ("credits.claimable_as_dependent", False),
+    ("credits.qualifying_child_of_another", False),
+    ("credits.taxpayer_id", "ssn_valid_for_work"),
+    ("credits.months_main_home_in_us", 12),
+    ("credits.us_citizen_or_resident_all_year", True),
+    ("credits.foreign_earned_income_exclusion", False),
+    ("credits.eic_qualifying_children", 0),
+    ("credits.investment_income_cents", 0),
+    ("credits.prior_credit_disallowed", "no"),
+]
+
+
+def test_review_plan_uses_readback_agi_and_reports_answered_credit_questions(conn, tmp_path: Path) -> None:
+    from finance_cli import tax_intake
+
+    _freeze(conn)  # line 31 $40,000
+    readback = _readback()
+    readback["summaries"][0]["key_values"] = {"Adjusted gross income": "37,174", "Earned income credit": "0"}
+    _verify(conn, tmp_path, readback)
+
+    def a2_line() -> tuple[dict[str, Any], str]:
+        result = tax_review.handle_review_plan(_ns(), conn)
+        screen = result["data"]["work_order"]["taxpayer_answers"]["earned_income_credit_screen"]
+        [line] = [line for line in result["cli_report"].splitlines() if "earned income credit questions:" in line]
+        return screen, line
+
+    screen, line = a2_line()
+    # The Federal Tax Summary's "Adjusted gross income" is the recorded AGI; line 31 is no longer the proxy.
+    assert (screen["agi_cents"], screen["agi_source"], screen["screened_as"]) == (3_717_400, "readback", "readback_agi")
+    assert "Schedule C line 31 is $40,000.00 (above $0); AGI read back from the software is $37,174.00, under the $75,000.00 screening ceiling." in line
+    assert "proxy" not in line
+    assert line.endswith("0 of 10 answered; ask: finance_cli tax intake next --year 2025 --section credits")
+
+    facts = [{"fact_key": key, "value": value, "status": "attested"} for key, value in CREDIT_ANSWERS]
+    assert tax_intake.answer_questions(conn, YEAR, facts, commit=True, reason="taxpayer answers")["rejected"] == []
+    screen, line = a2_line()
+    assert (screen["questions_applicable"], screen["questions_answered"], screen["questions_attested"], screen["section_command"]) == (10, 10, 10, None)
+    assert line.endswith("All 10 answered (attested).")
+    assert "ask:" not in line
+
+    unknown = {"fact_key": "credits.investment_income_cents", "value": None, "status": "unknown"}
+    assert tax_intake.answer_questions(conn, YEAR, [unknown], commit=True, reason="taxpayer unsure")["rejected"] == []
+    _screen, line = a2_line()
+    assert line.endswith("All 10 answered (9 attested).")
+
+
+def test_review_plan_a6_shows_the_imported_prior_return_without_a_preparer_path(conn) -> None:
+    def a6() -> tuple[dict[str, Any], str]:
+        result = tax_review.handle_review_plan(_ns(), conn)
+        check = next(item for item in result["data"]["work_order"]["agent_checks"] if item["id"] == "A6")
+        assert check["inputs"]["prior_return"] == result["data"]["work_order"]["prior_return"]
+        return check["inputs"]["prior_return"], result["cli_report"]
+
+    _freeze(conn)
+    prior, report = a6()
+    assert (prior["imported"], prior["prior_year"], prior["prepared_year"], prior["carryforwards"]) == (False, 2024, 2025, [])
+    assert "  TY2024 return (feeds TY2025): not imported; import: finance_cli tax prior-year import --year 2024 --from-json <extraction.json> --commit --reason <reason>" in report
+
+    sha = "f" * 64
+    conn.execute(
+        "INSERT INTO tax_prior_returns (id, tax_year, form_set_json, filing_status, agi_cents, source_pdf_sha256, extraction_json, standard_or_itemized, confirmed_by_user)"
+        " VALUES ('tprior_1', 2024, '[\"1040\", \"Schedule C\", \"Schedule SE\"]', 'single', 4123400, ?, '{}', 'standard', 1)",
+        (sha,),
+    )
+    conn.execute(
+        "INSERT INTO carryforwards (id, from_tax_year, to_tax_year, item, jurisdiction, amount_cents, evidence_class, derivation_json, source_pdf_sha256, page_cite, confirmed)"
+        " VALUES ('tcf_1', 2024, 2025, 'capital_loss_lt', 'US-FED', 120000, 'SRC', '{\"_prior_year_import_id\": \"tprior_1\"}', ?, 'PDF p9: Schedule D line 15', 1)",
+        (sha,),
+    )
+    conn.execute(
+        "INSERT INTO agent_artifacts (id, sha256, rel_path, name, size_bytes, magic, producer) VALUES ('art_prior', ?, 'artifacts/ff/prior.pdf', 'return-2024.pdf', 10, 'pdf', 'user')",
+        (sha,),
+    )
+    conn.commit()
+    prior, report = a6()
+    assert (prior["imported"], prior["prior_return_id"], prior["form_set"], prior["source_pdf_sha256"]) == (True, "tprior_1", ["1040", "Schedule C", "Schedule SE"], sha)
+    assert [artifact["id"] for artifact in prior["artifacts"]] == ["art_prior"]
+    assert [(item["item"], item["amount_cents"], item["origin"], item["entry_ready"]) for item in prior["carryforwards"]] == [("capital_loss_lt", 120000, "imported", True)]
+    assert "agi_cents" not in json.dumps(prior) and "41,234" not in report and "artifacts/ff" not in json.dumps(prior)
+    assert "  TY2024 return (feeds TY2025): imported " in report
+    assert "forms 1040, Schedule C, Schedule SE; filing status single; standard; confirmed by the user" in report
+    assert f"source PDF sha256 {sha}; indexed artifact(s): art_prior (return-2024.pdf); open: finance_cli agent artifact show --sha256 {sha}" in report
+    assert "    capital_loss_lt US-FED from TY2024: $1,200.00 (SRC, confirmed, entry-ready, imported; cite PDF p9: Schedule D line 15; id tcf_1)" in report
+
+
+def test_sample_rows_show_a_linked_receipt_and_that_a_claimed_one_is_not_linked(conn) -> None:
+    conn.execute(
+        "INSERT INTO transactions (id, date, description, amount_cents, source) VALUES ('txn_zqx', '2025-03-20', 'ZQX HOLDINGS 88213', -7319, 'manual')"
+    )
+    conn.execute("INSERT INTO ledger_batches (id, op, reason, plan_hash) VALUES ('batch_zqx', 'txn.categorize', 'drafting supplies, receipt on file', 'h')")
+    conn.execute("INSERT INTO ledger_batch_rows (id, batch_id, table_name, row_pk, seq) VALUES ('batch_zqx:0', 'batch_zqx', 'transactions', 'txn_zqx', 0)")
+    conn.commit()
+    sample = {"row_id": "txn_zqx", "line": "schedule_c.line_22", "deductible_cents": 7319}
+    row = tax_review._row_evidence(conn, sample)
+    assert row["evidence_linked"] == "none" and row["evidence"] == []
+    assert row["receipt_linked"] == "no receipt linked in the product (a receipt may still exist)" and row["receipts"] == []
+    assert [item["reason"] for item in row["categorization_reasons"]] == ["drafting supplies, receipt on file"]
+
+    conn.execute(
+        "INSERT INTO agent_artifacts (id, sha256, rel_path, name, size_bytes, magic) "
+        "VALUES ('artifact_zqx', ?, 'uploads/artifacts/zqx.pdf', 'zqx.pdf', 10, 'application/pdf')",
+        ("a" * 64,),
+    )
+    conn.execute("INSERT INTO transaction_evidence (id, transaction_id, artifact_id) VALUES ('txev_zqx', 'txn_zqx', 'artifact_zqx')")
+    conn.commit()
+    row = tax_review._row_evidence(conn, sample)
+    assert row["receipt_linked"] == "receipt linked artifact_zqx"
+    assert [(item["kind"], item["name"]) for item in row["receipts"]] == [("receipt", "zqx.pdf")]
 
 
 # ---------------------------------------------------------------------------
@@ -631,8 +832,8 @@ def test_duplicate_expense_group_fails_d5_and_blocks_the_gate(conn, tmp_path: Pa
 def test_distinct_expense_rows_are_not_a_duplicate_group(conn, tmp_path: Path) -> None:
     rows = [
         *_base_rows(),
-        _row("schedule_c.line_27a.a", 120_000, title="Business Expenses", readback_text="Software subscriptions", status="human_entered"),
-        _row("schedule_c.line_27a.b", 120_000, title="Business Expenses", readback_text="Office supplies", status="human_entered"),
+        _row("schedule_c.line_27b.a", 120_000, title="Business Expenses", readback_text="Software subscriptions", status="human_entered"),
+        _row("schedule_c.line_27b.b", 120_000, title="Business Expenses", readback_text="Office supplies", status="human_entered"),
     ]
     _freeze(conn)
     _verify(conn, tmp_path, _readback(rows))
@@ -767,6 +968,96 @@ def test_d6_needs_an_explanation_item_but_never_blocks_the_gate(conn, tmp_path: 
     assert result["data"]["status"] == "waived"
     d6 = _checks(conn)["D6"]
     assert d6["status"] == "fail" and d6["waived"] is True and d6["findings"][0]["waived"] is True
+
+
+def test_a_d6_variance_is_explained_with_the_users_words_not_waived(conn, tmp_path: Path) -> None:
+    _prior_return(conn, schedule_c_net=1_000_000)
+    _, _, submitted = _review_with(conn, tmp_path)
+    [item] = [entry for entry in submitted["data"]["items_opened"] if entry["check_id"] == "D6"]
+    [listed] = [entry for entry in tax_review.gate_status(conn, YEAR)["non_blocking"] if entry["item_id"] == item["id"]]
+    assert listed["resolution"].startswith("Explain or correct:") and "--action answered" in listed["resolution"]
+    assert listed["next_steps"][0].startswith(f"finance_cli tax review disposition --item {item['id']} --action answered --evidence-ref ")
+    assert listed["next_steps"][1].startswith(f"finance_cli tax review disposition --item {item['id']} --action waive --by user")
+
+    missing_ref = lambda: tax_review.handle_review_disposition(  # noqa: E731
+        _ns(item_id=item["id"], action="answered", rationale="first business year", commit=True, reason="explain"), conn
+    )
+    with pytest.raises(ValidationError) as excinfo:
+        missing_ref()
+    assert excinfo.value.error_code == "evidence_ref_required" and "the user's explanation" in excinfo.value.user_message
+    result = tax_review.handle_review_disposition(
+        _ns(item_id=item["id"], action="answered", evidence_ref="msg_123",
+            rationale="2025 was my first year of self-employment; 2024 was wages only", commit=True, reason="user explained the change"),
+        conn,
+    )
+    assert result["data"]["status"] == "answered"
+    d6 = _checks(conn)["D6"]
+    assert d6["status"] == "fail" and d6["waived"] is True
+    # Shown as answered (not waived), with the user's explanation quoted wherever waivers are.
+    words = '"2025 was my first year of self-employment; 2024 was wages only" (said in msg_123)'
+    plan_report = tax_review.handle_review_plan(_ns(), conn)["cli_report"]
+    assert "(answered)" in plan_report and "(waived)" not in plan_report
+    assert words in tax_review.handle_gate(_ns(), conn)["cli_report"]
+    assert words in tax_review.handle_presend_packet(_ns(), conn)["cli_report"]
+
+
+def test_a_blocker_finding_cannot_be_answered_instead_of_fixed_or_waived(conn, tmp_path: Path) -> None:
+    blocker = {"id": "F-001", "check_id": "A3", "severity": "blocker", "title": "Receipt missing", "recommended_action": "answer"}
+    _, _, submitted = _review_with(conn, tmp_path, verdict="NO_GO", findings=[blocker])
+    item_id = submitted["data"]["items_opened"][0]["id"]
+    with pytest.raises(ValidationError) as excinfo:
+        tax_review.handle_review_disposition(
+            _ns(item_id=item_id, action="answered", evidence_ref="msg_1", rationale="x", commit=True, reason="x"), conn
+        )
+    assert excinfo.value.error_code == "answered_only_for_user_question"
+
+
+def _wages_only_prior(conn, *, agi: int, total_income: int | None) -> None:
+    conn.execute(
+        """
+        INSERT INTO tax_prior_returns
+            (id, tax_year, form_set_json, filing_status, agi_cents, total_income_cents, schedule_c_net_cents, source_pdf_sha256, extraction_json)
+        VALUES ('tprior_w2', ?, '["1040"]', 'single', ?, ?, NULL, ?, '{}')
+        """,
+        (YEAR - 1, agi, total_income, "a" * 64),
+    )
+    conn.commit()
+
+
+def test_d6_compares_agi_and_total_income_from_the_readback_against_a_wages_only_prior_return(conn, tmp_path: Path) -> None:
+    _wages_only_prior(conn, agi=5_000_000, total_income=5_500_000)
+    _freeze(conn)
+    labelled = {"Adjusted gross income": "$70,000", "Total income": "$58,000"}
+    _verify(conn, tmp_path, _readback(summaries=[{"page_title": TITLE + "Federal Tax Summary", "text_sha256": "b" * 64, "key_values": labelled}]))
+    d6 = _checks(conn)["D6"]
+    assert d6["status"] == "fail" and d6["yoy_compared"] == 2
+    assert [finding["summary"] for finding in d6["findings"]] == ["D6: Adjusted gross income changed 40.0% year over year (needs an explanation)"]
+    lines = {line["label"]: line for line in d6["yoy_lines"]}
+    assert lines["Adjusted gross income"]["status"] == "compared" and lines["Adjusted gross income"]["exceeds_thresholds"] is True
+    assert lines["Total income"]["status"] == "compared" and lines["Total income"]["exceeds_thresholds"] is False
+    assert lines["Schedule C net profit"] == {
+        "label": "Schedule C net profit", "status": "not_compared", "reason": f"the {YEAR - 1} prior-year return has no Schedule C net profit",
+    }
+    assert lines["Total tax"]["status"] == "not_compared"
+    assert d6["notes"].startswith("1 line(s) exceed the year-over-year thresholds. Compared 2 of 4 year-over-year line(s).")
+
+
+def test_d6_that_compares_nothing_is_not_evaluated_never_within_thresholds(conn, tmp_path: Path) -> None:
+    # Prior AGI only (no Schedule C, no totals); the current readback carries no AGI.
+    _wages_only_prior(conn, agi=5_000_000, total_income=None)
+    _freeze(conn)
+    _verify(conn, tmp_path)
+    d6 = _checks(conn)["D6"]
+    assert d6["status"] == "not_applicable" and d6["yoy_compared"] == 0
+    assert d6["notes"].startswith("Not evaluated: no year-over-year line had figures on both sides. Compared 0 of 4")
+    assert "within" not in d6["notes"]
+    agi = next(line for line in d6["yoy_lines"] if line["label"] == "Adjusted gross income")
+    assert agi["reason"] == (
+        'the verified readback has no Adjusted gross income: add "Adjusted gross income" to the Federal Tax Summary '
+        "page's key_values in the readback and verify it again"
+    )
+    assert "form_1040.agi" not in d6["notes"]
+    assert all(line["status"] == "not_compared" and line["reason"] for line in d6["yoy_lines"])
 
 
 def test_d7_blocks_past_the_original_deadline_without_an_extension(conn, tmp_path: Path, monkeypatch) -> None:
@@ -933,13 +1224,28 @@ def test_distinctness_persisted_for_gate_reads(conn, tmp_path: Path) -> None:
 
 def test_payment_in_readback_verified_in_tax_payments_passes_d4(conn, tmp_path: Path) -> None:
     payment_id = tax_payments.handle_payments_add(
-        _ns(amount_cents=250_000, paid_on="2025-04-15", kind="extension", verification="agency_record", designated_year=YEAR, origin="user", commit=True, reason="IRS record"),
+        _ns(amount_cents=250_000, paid_on="2025-04-15", kind="extension", verification="agency_record", designated_year=YEAR, origin="user", evidence_sha256=agency_record(conn), commit=True, reason="IRS record"),
         conn,
     )["data"]["payment"]["id"]
     rows = [*_base_rows(), _row(f"payment.{payment_id}", 250_000, title=PAYMENT_PAGE)]
     _review_with(conn, tmp_path, _readback(rows))
     assert _checks(conn)["D4"]["status"] == "pass"
     assert tax_review.gate_status(conn, YEAR)["can_hand_off"] is True
+
+
+def test_bank_matched_payment_ties_d4_once_the_user_confirms_its_year(conn, tmp_path: Path) -> None:
+    conn.execute(
+        "INSERT INTO transactions (id, date, description, amount_cents, source) "
+        "VALUES ('txn_irs_ext', '2025-04-15', 'IRS USATAXPYMT 4868', -250000, 'manual')"
+    )
+    payment_id = tax_payments.handle_payments_add(
+        _ns(amount_cents=250_000, paid_on="2025-04-15", kind="extension", verification="ledger_txn", txn_id="txn_irs_ext",
+            designated_year=YEAR, origin="user", confirm=True, commit=True, reason="user: the April payment was the 2025 extension"),
+        conn,
+    )["data"]["payment"]["id"]
+    rows = [*_base_rows(), _row(f"payment.{payment_id}", 250_000, title=PAYMENT_PAGE)]
+    _review_with(conn, tmp_path, _readback(rows))
+    assert _checks(conn)["D4"]["status"] == "pass"
 
 
 def test_payment_verified_after_review_makes_the_review_stale_and_needs_a_new_one(conn, tmp_path: Path) -> None:
@@ -951,7 +1257,7 @@ def test_payment_verified_after_review_makes_the_review_stale_and_needs_a_new_on
     assert tax_review.gate_status(conn, YEAR)["conditions"]["G3"] is False
 
     tax_payments.handle_payments_verify(
-        _ns(payment_id=payment_id, verification="agency_record", designated_year=YEAR, commit=True, reason="IRS record found"), conn
+        _ns(payment_id=payment_id, verification="agency_record", designated_year=YEAR, evidence_sha256=agency_record(conn), commit=True, reason="IRS record found"), conn
     )
     status = tax_review.gate_status(conn, YEAR)
     assert status["conditions"]["G3"] is True  # D4 itself is satisfied...

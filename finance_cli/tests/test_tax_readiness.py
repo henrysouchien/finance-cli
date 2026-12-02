@@ -26,6 +26,7 @@ from finance_cli.exceptions import ValidationError
 from finance_cli.tests.test_tax_doc_cmd import ORDINARY, TRADE, _import, _payload, _write_pdf
 from finance_cli.tests.test_tax_filing_export import _seed_ledger, _seed_ruling
 from finance_cli.user_rules import invalidate_rules_cache
+from finance_cli.tests._tax_review_fixtures import agency_record
 
 YEAR = 2025
 TODAY = date(2026, 10, 22)
@@ -142,6 +143,20 @@ def test_profile_unanswered_and_reconfirmation_are_distinct(db_path):
     _assert_contract(data)
 
 
+def test_closeout_only_question_never_counts_toward_readiness(db_path):
+    with connect(db_path) as conn:
+        unanswered = _readiness(conn)
+        assert not [row for row in unanswered["blockers"] if "payments.estimated_payments_made" in row["id"] + row["detail"]]
+        tax_intake.answer_questions(
+            conn, YEAR, [{"fact_key": "payments.estimated_payments_made", "value": False, "status": "attested"}],
+            commit=True, reason="no estimated payments",
+        )
+        answered = _readiness(conn)
+    # Answering it changes nothing readiness (D5) sees: same blockers, same "more facts" count.
+    assert unanswered["blockers"] == answered["blockers"]
+    _assert_contract(answered)
+
+
 @pytest.mark.parametrize("state", ["unknown", "requested", "blocked"])
 def test_real_source_cell_states(db_path, state):
     with connect(db_path) as conn:
@@ -153,6 +168,26 @@ def test_real_source_cell_states(db_path, state):
         ignored = _readiness(conn)
     assert f"source_cell_{state}" in _kinds(data)
     assert not any(kind.startswith("source_cell_") for kind in _kinds(ignored))
+    _assert_contract(data)
+
+
+def test_unknown_month_blocker_names_the_source_update_step(db_path):
+    with connect(db_path) as conn:
+        source_id = _source(conn, opened_on=None, closed_on=None)
+        for period in ("2025-03", "2025-05"):
+            tax_sources.mark_source_evidence(
+                conn, source_id=source_id, period=period, state="acquired", reason="fixture", commit=True
+            )
+        data = _readiness(conn)
+    blockers = {row["id"]: row for row in data["blockers"] if row["kind"] == "source_cell_unknown"}
+    edge = blockers[f"source:{source_id}:month:2025-01"]
+    assert edge["next_command"] == f"finance_cli tax sources update --year {YEAR} --source {source_id}"
+    assert edge["detail"] == (
+        "Readiness Card 2025-01: unknown (no statement recorded and no activity in the books that month; if the "
+        "account was not open then, record the date it opened)."
+    )
+    gap = blockers[f"source:{source_id}:month:2025-04"]
+    assert gap["next_command"] == f"finance_cli tax sources status --year {YEAR}"
     _assert_contract(data)
 
 
@@ -195,7 +230,8 @@ def test_real_ledger_blocker_uses_owning_health_result(db_path):
 
 
 @pytest.mark.parametrize("kind", [
-    "transfer_unpaired", "transfer_linked_counted", "dedup_unresolved", "rules_armed_unconfirmed",
+    "transfer_unpaired", "revenue_platform_unaccounted", "transfer_linked_counted", "dedup_unresolved",
+    "rules_armed_unconfirmed",
     "rulings_proposed_pending", "ruling_conflicts", "seed_rows", "schedule_c_unmapped", "uncategorized_business",
 ])
 def test_each_owning_ledger_blocker_maps_without_reimplementing_checks(db_path, monkeypatch, kind):
@@ -229,6 +265,7 @@ def test_payment_owner_inclusion_and_exclusion_rules(db_path, origin, verificati
         payment = tax_payments.handle_payments_add(_args(
             amount_cents=250000, paid_on="2025-04-15", origin=origin,
             verification=verification, designated_year=YEAR, txn_id=txn_id,
+            evidence_sha256=agency_record(conn) if verification == "agency_record" else None,
         ), conn)["data"]["payment"]
         if excluded:
             tax_payments.handle_payments_exclude(_args(payment_id=payment["id"]), conn)

@@ -268,20 +268,38 @@ RAW_ENTRIES: dict[str, dict[str, Any]] = {
         "IRC § 6050W as amended by P.L. 119-21 (OBBBA) § 70432: $20,000 and 200 transactions",
         "https://www.irs.gov/instructions/i1099k",
     ),
+    "form_1099_thresholds.int_cents": sourced(
+        1_000,
+        "IRC § 6049 / Treas. Reg. § 1.6049-4: Form 1099-INT for $10 or more of interest paid",
+        "https://www.irs.gov/instructions/i1099int",
+    ),
     # --- Schedule C line map ---
+    # The one owner of Schedule C line numbers and labels for TY2025: the category seed derives each row's line
+    # number from its label here, and every report labels a line from here. Checked line by line against the 2025
+    # form (Parts I-III). 2025 moved other expenses (from line 48) to line 27b; line 27a is now the energy efficient
+    # commercial buildings deduction (Instructions for Schedule C (2025), What's New).
     "schedule_c_lines": sourced(
         {
             "1": "Gross receipts or sales",
             "2": "Returns and allowances",
+            "3": "Subtract line 2 from line 1",
             "4": "Cost of goods sold",
+            "5": "Gross profit",
+            "6": "Other income",
+            "7": "Gross income",
             "8": "Advertising",
             "9": "Car and truck expenses",
             "10": "Commissions and fees",
             "11": "Contract labor",
+            "12": "Depletion",
             "13": "Depreciation and section 179",
+            "14": "Employee benefit programs",
             "15": "Insurance (other than health)",
+            "16a": "Mortgage interest (paid to banks, etc.)",
+            "16b": "Other interest",
             "17": "Legal and professional services",
             "18": "Office expense",
+            "19": "Pension and profit-sharing plans",
             "20a": "Rent or lease (vehicles, machinery, equipment)",
             "20b": "Rent or lease (other business property)",
             "21": "Repairs and maintenance",
@@ -291,14 +309,17 @@ RAW_ENTRIES: dict[str, dict[str, Any]] = {
             "24b": "Deductible meals",
             "25": "Utilities",
             "26": "Wages",
-            "27a": "Other expenses",
+            "27a": "Energy efficient commercial buildings deduction",
+            "27b": "Other expenses",
             "28": "Total expenses",
+            "29": "Tentative profit or (loss)",
             "30": "Expenses for business use of your home",
             "31": "Net profit or (loss)",
             "42": "COGS (Part III)",
         },
-        "IRS Schedule C (Form 1040) instructions",
-        "https://www.irs.gov/instructions/i1040sc",
+        "IRS Schedule C (Form 1040) 2025 and its 2025 instructions (What's New: other expenses on line 27b)",
+        "https://www.irs.gov/pub/irs-prior/f1040sc--2025.pdf",
+        as_of="2026-11-30",
     ),
     # --- Filing deadlines (TY2025 returns, filed in 2026) ---
     "deadlines.federal": sourced(
@@ -397,8 +418,8 @@ RAW_ENTRIES: dict[str, dict[str, Any]] = {
             },
             {
                 "key": "form_1099_thresholds",
-                "description": "Form 1099-NEC / 1099-MISC / 1099-K reporting thresholds",
-                "source": "IRC §§ 6041, 6041A, 6050W",
+                "description": "Form 1099-NEC / 1099-MISC / 1099-K / 1099-INT reporting thresholds",
+                "source": "IRC §§ 6041, 6041A, 6049, 6050W",
                 "url": "https://www.irs.gov/instructions/i1099mec",
                 "as_of": "2026-10-01",
                 "status": "verified",

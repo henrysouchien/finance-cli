@@ -196,8 +196,13 @@ def test_every_mutating_tax_leaf_without_commit_writes_zero_rows_and_returns_can
         assert payload["status"] == "success", f"{command_name}: {payload}"
         assert payload["data"]["dry_run"] is True, f"{command_name}: {payload['data']}"
         assert payload["data"]["side_effects"] == [], f"{command_name}: {payload['data']}"
-        expected_next = f"finance_cli {' '.join(tokens)}" if is_dual else f"finance_cli {' '.join(tokens)} --commit"
-        assert payload["data"]["next"] == expected_next, f"{command_name}: {payload['data']}"
+        # The next step is this leaf's commit form; it may name a flag the leaf needs (tax handoff --gate send).
+        leaf_command = f"finance_cli {' '.join(tokens)}"
+        if is_dual:
+            assert payload["data"]["next"] == leaf_command, f"{command_name}: {payload['data']}"
+        else:
+            assert payload["data"]["next"].startswith(leaf_command), f"{command_name}: {payload['data']}"
+            assert payload["data"]["next"].endswith(" --commit"), f"{command_name}: {payload['data']}"
         assert {"dry_run", "would_change", "plan_hash", "batch_id", "backup_path", "next"} <= set(
             payload["data"].keys()
         ), f"{command_name}: {payload['data']}"

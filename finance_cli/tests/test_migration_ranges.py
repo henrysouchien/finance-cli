@@ -39,13 +39,17 @@ def test_merged_migrations_within_plan_ranges_and_schema_version_matches_max() -
     assert "only" in db.RESERVED_MIGRATION_ASSIGNMENTS[112]
     assert db.MIGRATION_PLAN_RANGES["cost-ledger-completeness"] == (114, 115)
     assert db.MIGRATION_PLAN_RANGES["web-chat-display"] == (116, 116)
-    assert db.SCHEMA_VERSION == 116
+    assert db.MIGRATION_PLAN_RANGES["schedule-c-line-27b"] == (117, 117)
+    assert db.MIGRATION_PLAN_RANGES["receipt-transaction-link"] == (118, 118)
+    assert db.MIGRATION_PLAN_RANGES["interest-income-category"] == (119, 119)
+    assert db.MIGRATION_PLAN_RANGES["ruling-business-cents"] == (120, 120)
+    assert db.SCHEMA_VERSION == 120
     assert db.RESERVED_MIGRATION_ASSIGNMENTS[114] == "114_cost_ledger_provider_open.sql"
 
 
 def test_out_of_range_migration_file_rejected(tmp_path: Path) -> None:
     for index, illegal in enumerate(
-        ("086_illegal_gap.sql", "099_unreserved.sql", "117_overflow.sql")
+        ("086_illegal_gap.sql", "099_unreserved.sql", "120_overflow.sql")
     ):
         scratch = _scratch_migrations(tmp_path, name=f"migrations_{index}")
         (scratch / illegal).write_text("-- illegal\n", encoding="utf-8")

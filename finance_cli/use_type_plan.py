@@ -37,11 +37,34 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     )
 
 
-def _selector_clauses(conn: sqlite3.Connection, selector: dict[str, Any]) -> tuple[list[str], list[Any]]:
+def use_type_applies_sql(conn: sqlite3.Connection, alias: str = "t") -> str:
+    """SQL predicate for the rows a use type applies to: income and spending, never a card payment
+    (``is_payment``) or a matched transfer leg, which are neither.
+
+    The one owner of that set: filter-selected use-type edits (``txn set-use-type``, bulk ``txn categorize
+    --use-type``, ``account set-business --backfill``, ``cat classify-use-type``), ``txn list --use-type`` and the
+    ``ledger health`` ``null_use_type_active`` count all read it, so a bulk edit changes exactly the rows the
+    matching list shows and the blocker counts.
+    """
+    clause = f"COALESCE({alias}.is_payment, 0) = 0"
+    if _table_exists(conn, "transfer_links"):
+        clause += (
+            " AND NOT EXISTS (SELECT 1 FROM transfer_links tl WHERE tl.status = 'matched'"
+            f" AND (tl.leg_a_txn_id = {alias}.id OR tl.leg_b_txn_id = {alias}.id))"
+        )
+    return f"({clause})"
+
+
+def _selector_clauses(
+    conn: sqlite3.Connection, selector: dict[str, Any], *, sets_use_type: bool
+) -> tuple[list[str], list[Any]]:
     clauses: list[str] = []
     params: list[Any] = []
     if "ids" not in selector:
         clauses.append("t.is_active = 1")
+        if sets_use_type:
+            # Named ids are the user's explicit choice (transfer legs go through the --allow-transfer guard).
+            clauses.append(use_type_applies_sql(conn))
     if "date_from" in selector:
         clauses.append("t.date >= ?")
         params.append(selector["date_from"])
@@ -74,8 +97,10 @@ def _selector_clauses(conn: sqlite3.Connection, selector: dict[str, Any]) -> tup
     return clauses, params
 
 
-def _select_rows(conn: sqlite3.Connection, selector: dict[str, Any], *, strict_ids: bool) -> list[sqlite3.Row]:
-    clauses, params = _selector_clauses(conn, selector)
+def _select_rows(
+    conn: sqlite3.Connection, selector: dict[str, Any], *, strict_ids: bool, sets_use_type: bool
+) -> list[sqlite3.Row]:
+    clauses, params = _selector_clauses(conn, selector, sets_use_type=sets_use_type)
     ids = selector.get("ids")
     if not ids:
         return conn.execute(f"{_ROW_SELECT} WHERE {' AND '.join(clauses)}", tuple(params)).fetchall()
@@ -154,7 +179,9 @@ def build_use_type_plan(
     claimed: dict[str, int] = {}
     matched: list[tuple[sqlite3.Row, dict[str, Any]]] = []
     for index, decision in enumerate(decisions):
-        for row in _select_rows(conn, decision["selector"], strict_ids=strict_ids):
+        for row in _select_rows(
+            conn, decision["selector"], strict_ids=strict_ids, sets_use_type=decision["use_type_set"]
+        ):
             txn_id = str(row["id"])
             if txn_id in claimed:
                 raise ValidationError(

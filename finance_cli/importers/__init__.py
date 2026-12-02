@@ -40,6 +40,8 @@ class ImportReport:
     tieout: dict[str, Any] | None = None
     opening_balance_cents: int | None = None
     new_balance_cents: int | None = None
+    # The date ``new_balance_cents`` is stated as of (the last running-balance row's date).
+    new_balance_date: str | None = None
     # What a preview shows: the destination accounts and the first rows with their outcome.
     accounts: list[dict[str, Any]] = field(default_factory=list)
     preview_rows: list[dict[str, Any]] = field(default_factory=list)
@@ -244,6 +246,7 @@ def _apply_running_balance_tieout(report: ImportReport, rows: list[dict[str, str
     first_amount, first_balance = entries[0][2:]
     opening = first_balance - first_amount if first_balance is not None and first_amount is not None else None
     closing = entries[-1][3]
+    closing_date = entries[-1][1]
     net = sum(entry[2] for entry in entries) if all(entry[2] is not None for entry in entries) else None
     expected_closing = opening + net if opening is not None and net is not None else None
     delta = closing - expected_closing if closing is not None and expected_closing is not None else None
@@ -265,6 +268,7 @@ def _apply_running_balance_tieout(report: ImportReport, rows: list[dict[str, str
     report.tieout_method = "csv_running_balance"
     report.opening_balance_cents = opening
     report.new_balance_cents = closing
+    report.new_balance_date = closing_date
     tieout.update(
         status=report.reconcile_status,
         method=report.tieout_method,
@@ -284,7 +288,7 @@ def _insert_csv_import_batch(
     file_hash: str,
     source_name: str,
     report: ImportReport,
-    account_id: str | None = None,
+    account_id: str | None,
 ) -> str:
     batch_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(import_batches)").fetchall()}
     values: dict[str, Any] = {
@@ -299,10 +303,7 @@ def _insert_csv_import_batch(
         "reconcile_status": report.reconcile_status,
         "statement_total_cents": None,
         "extracted_total_cents": None,
-        # The batch's account when every row went to one (the import resolved it once).
-        "account_id": account_id if account_id is not None else (
-            str(report.accounts[0]["account_id"]) if len(report.accounts) == 1 else None
-        ),
+        "account_id": account_id,
         "opening_balance_cents": report.opening_balance_cents,
         "new_balance_cents": report.new_balance_cents,
         "tieout_method": report.tieout_method,
@@ -355,6 +356,9 @@ _INSTITUTION_EQUIVALENTS: dict[str, list[str]] = {
     "Bank of America": ["Merrill"],
     "Merrill": ["Bank of America"],
 }
+
+
+_BANK_ACCOUNT_TYPES = frozenset({"checking", "savings"})
 
 
 def _normalize_account_type(value: str | None) -> str | None:
@@ -421,25 +425,38 @@ def _hash_account(
     holding that id (its own row, or the account an alias already moved it into) is a different account: a
     Chase checking export and a Chase card export that name no ending hash alike, and the checking rows must
     never land in the card. Such a file's id also carries its type. The type is the file's, else the row's.
+    Whether a bank statement is checking or savings is read from its text; when the user has set the holding
+    account's type (``account set-type``) to checking or savings, that type is the file's.
     """
     declared_type = _normalize_account_type(account_type)
     account_id = _account_id_for_source(cli_source, card_ending)
 
-    def held_by(candidate_id: str) -> tuple[sqlite3.Row | None, str | None]:
-        row = conn.execute("SELECT id, account_type FROM accounts WHERE id = ?", (candidate_id,)).fetchone()
+    def held_by(candidate_id: str) -> tuple[sqlite3.Row | None, str | None, str | None]:
+        row = conn.execute(
+            "SELECT id, account_type, account_type_override FROM accounts WHERE id = ?", (candidate_id,)
+        ).fetchone()
         holder = row or conn.execute(
             """
-            SELECT a.account_type FROM account_aliases aa JOIN accounts a ON a.id = aa.canonical_id
+            SELECT a.account_type, a.account_type_override
+              FROM account_aliases aa JOIN accounts a ON a.id = aa.canonical_id
              WHERE aa.hash_account_id = ?
             """,
             (candidate_id,),
         ).fetchone()
-        return row, _normalize_account_type(str(holder["account_type"] or "")) if holder else None
+        if holder is None:
+            return row, None, None
+        return (
+            row,
+            _normalize_account_type(str(holder["account_type"] or "")),
+            _normalize_account_type(holder["account_type_override"]),
+        )
 
-    existing, holder_type = held_by(account_id)
+    existing, holder_type, user_type = held_by(account_id)
+    if declared_type in _BANK_ACCOUNT_TYPES and user_type in _BANK_ACCOUNT_TYPES:
+        declared_type = user_type
     if declared_type and holder_type and holder_type != declared_type:
         account_id = _account_id_for_source(cli_source, card_ending, declared_type)
-        existing, holder_type = held_by(account_id)
+        existing, holder_type, _ = held_by(account_id)
     existing_type = _normalize_account_type(str(existing["account_type"] or "")) if existing else None
     return account_id, existing, declared_type or existing_type
 
@@ -1461,6 +1478,13 @@ def import_normalized_rows(
         report.imported_at = str(existing_batch["created_at"])
 
     if not dry_run:
+        # The account every row went to (given, or resolved once for the batch); a file spanning
+        # several accounts has none, and its running balance is no one account's.
+        destination_id = account_id if account_id is not None else (
+            str(report.accounts[0]["account_id"]) if len(report.accounts) == 1 else None
+        )
+        if destination_id is not None and report.new_balance_cents is not None and report.new_balance_date:
+            record_statement_balance(conn, destination_id, report.new_balance_cents, report.new_balance_date)
         import_batch_id = None
         if normalized_file_path is not None and file_hash and not existing_batch:
             import_batch_id = _insert_csv_import_batch(
@@ -1469,7 +1493,7 @@ def import_normalized_rows(
                 file_hash=file_hash,
                 source_name=source_name,
                 report=report,
-                account_id=account_id,
+                account_id=destination_id,
             )
         _record_csv_import(
             conn, report, rulings, backup_path=str(backup_path), import_batch_id=import_batch_id,
@@ -1831,7 +1855,7 @@ def import_vendor_memory_csv(
 
 
 from .csv_normalizers import NormalizeResult, detect_csv_institution, normalize_csv, supported_institutions  # noqa: E402
-from .pdf import ExtractResult, extract_transactions, import_pdf_statement  # noqa: E402
+from .pdf import ExtractResult, extract_transactions, import_pdf_statement, record_statement_balance  # noqa: E402
 
 __all__ = [
     "ExtractResult",

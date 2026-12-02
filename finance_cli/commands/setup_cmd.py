@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import inspect
+import configparser
+import importlib.util
 import os
 import re
 import shutil
@@ -17,7 +19,7 @@ from typing import Any
 import yaml
 
 from ..advisory.tax_tables import default_year
-from ..category_seed import seed_canonical_categories as _seed_canonical_categories
+from ..category_seed import seed_standard_ledger
 from ..config import PACKAGE_TEMPLATE_DIR, DEFAULT_ENV_PATH, PROJECT_ROOT, get_db_path
 from ..db import _connected_main_db_path, resolve_target
 from ..ledger_guard import write_counts
@@ -221,16 +223,25 @@ def _build_check(
     return payload
 
 
+def _aws_profile_region() -> str:
+    """Region of the active AWS profile, read from the shared config file as botocore resolves it."""
+    config_path = Path(os.getenv("AWS_CONFIG_FILE") or "~/.aws/config").expanduser()
+    profile = str(os.getenv("AWS_PROFILE") or os.getenv("AWS_DEFAULT_PROFILE") or "default").strip()
+    parser = configparser.RawConfigParser()
+    parser.read(config_path, encoding="utf-8")
+    section = "default" if profile == "default" else f"profile {profile}"
+    return str(parser.get(section, "region", fallback="") or "").strip()
+
+
 def _aws_readiness() -> dict[str, Any]:
-    try:
-        import boto3
-    except Exception as exc:  # pragma: no cover - import path tested via monkeypatch
+    # Presence only: importing boto3 pulls in urllib3, which opens a socket at import time.
+    if importlib.util.find_spec("boto3") is None:
         return {
             "ok": False,
             "has_boto3": False,
             "region": None,
             "region_source": None,
-            "error": f"boto3 not importable: {exc}",
+            "error": "boto3 not installed",
         }
 
     env_default = str(os.getenv("AWS_DEFAULT_REGION") or "").strip()
@@ -254,8 +265,8 @@ def _aws_readiness() -> dict[str, Any]:
         }
 
     try:
-        region_from_profile = str(boto3.session.Session().region_name or "").strip()
-    except Exception as exc:  # pragma: no cover - defensive
+        region_from_profile = _aws_profile_region()
+    except (OSError, configparser.Error) as exc:
         return {
             "ok": False,
             "has_boto3": True,
@@ -526,7 +537,7 @@ def _check_backup_fresh(*, conn, db_path, year, probe) -> dict[str, Any]:
     )
 
 
-def _check_provider_credits(*, conn, db_path, year, probe) -> dict[str, Any]:
+def _check_provider_credits(*, conn, db_path, year, probe, rules_path: Path | None = None) -> dict[str, Any]:
     env_path = _resolve_env_path()
     dotenv_disabled = str(os.getenv("FINANCE_CLI_DISABLE_DOTENV") or "").strip().lower() in _ENV_DISABLE_VALUES
     present = {
@@ -576,12 +587,20 @@ def _check_provider_credits(*, conn, db_path, year, probe) -> dict[str, Any]:
             "OK",
             f"{summary} (key presence only; no live credit probe)",
         )
+    others = _non_ai_statement_backends(conn, rules_path)
+    if others:
+        return _build_check(
+            "provider_credits",
+            "Provider Credits",
+            "OK",
+            f"Statement extraction ready with {', '.join(others)}; AI keys not needed ({summary})",
+        )
     return _build_check(
         "provider_credits",
         "Provider Credits",
         "FAIL" if probe else "WARN",
         f"No usable extraction backend: {summary}",
-        "Set ANTHROPIC_API_KEY or OPENAI_API_KEY in .env",
+        "Set BSC_API_KEY (bank statement converter), or ANTHROPIC_API_KEY or OPENAI_API_KEY, in .env",
     )
 
 
@@ -1013,12 +1032,44 @@ def _check_ai_keys(*, conn, db_path=None, year=None, probe=False, rules_path=Non
     return checks
 
 
+def _non_ai_statement_backends(conn, rules_path: Path | None) -> list[str]:
+    """Statement extractors other than AI whose offline checks pass, as `ingest doctor` (their owner) reports them."""
+    from .ingest import run_ingest_doctor
+
+    try:
+        report = run_ingest_doctor(conn, no_probe=True, rules_path=rules_path)
+    except ValueError:
+        return []
+    return [backend["backend"] for backend in report["backends"] if backend["backend"] != "ai" and backend.get("healthy")]
+
+
+def _check_ai_keys_tax(*, conn, db_path=None, year=None, probe=False, rules_path=None) -> list[dict[str, Any]]:
+    """Tax prep needs AI keys only when no other statement extractor is ready."""
+    checks = _check_ai_keys(conn=conn, rules_path=rules_path)
+    others = _non_ai_statement_backends(conn, rules_path) if checks[0]["status"] == "FAIL" else []
+    if others:
+        ai = checks[0]
+        checks[0] = _build_check(
+            "ai_keys", "AI Keys", "WARN",
+            f"Not needed: statements extract with {', '.join(others)}; AI keys only add AI extraction and "
+            f"categorization ({ai['detail']})",
+            provider=ai.get("provider"), model=ai.get("model"), config_source=ai.get("config_source"),
+        )
+    return checks
+
+
+def _has_plaid_items(conn) -> bool:
+    return bool(conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plaid_items'"
+    ).fetchone()) and conn.execute("SELECT 1 FROM plaid_items LIMIT 1").fetchone() is not None
+
+
 register_tax_check_provider("ledger_target", _check_ledger_target_tax, scope="server", label="Ledger Target", order=10)
 register_tax_check_provider("tax_tables", _check_tax_tables, scope="server", label="Tax tables", order=15)
 register_tax_check_provider("backup_fresh", _check_backup_fresh, scope="server", label="Backup Fresh", order=20)
 register_tax_check_provider("seed_data", _check_seed_data, scope="server", label="Seed Data", order=25)
 register_tax_check_provider("ledger_health", _check_ledger_health, scope="server", label="Ledger Health", order=26)
-register_tax_check_provider("ai_keys", _check_ai_keys, scope="server", label="AI Keys", order=29)
+register_tax_check_provider("ai_keys", _check_ai_keys_tax, scope="server", label="AI Keys", order=29)
 register_tax_check_provider("provider_credits", _check_provider_credits, scope="server", label="Provider Credits", order=30)
 register_tax_check_provider("stripe_cli", _check_stripe_cli, scope="client", label="Stripe CLI", order=40)
 register_tax_check_provider("plaid_health", _check_plaid_health, scope="server", label="Plaid Health", order=50)
@@ -1208,15 +1259,27 @@ def _run_env_checks(
             missing_parts.append("plaid-python missing")
         if plaid.missing_env:
             missing_parts.append("missing " + ", ".join(plaid.missing_env))
-        checks.append(
-            _build_check(
-                "plaid",
-                "Plaid",
-                "FAIL",
-                "; ".join(missing_parts) or "Plaid not configured",
-                "Install plaid-python and set PLAID_CLIENT_ID, PLAID_SECRET, PLAID_ENV.",
+        if profile == "tax" and not _has_plaid_items(conn):
+            # Tax prep needs Plaid only to sync accounts already linked; statements cover an unlinked year.
+            checks.append(
+                _build_check(
+                    "plaid",
+                    "Plaid",
+                    "WARN",
+                    "Not needed: no Plaid-linked accounts; tax prep imports statements (`ingest statement`) "
+                    f"({'; '.join(missing_parts) or 'Plaid not configured'})",
+                )
             )
-        )
+        else:
+            checks.append(
+                _build_check(
+                    "plaid",
+                    "Plaid",
+                    "FAIL",
+                    "; ".join(missing_parts) or "Plaid not configured",
+                    "Install plaid-python and set PLAID_CLIENT_ID, PLAID_SECRET, PLAID_ENV.",
+                )
+            )
 
     aws = _aws_readiness()
     if aws["ok"]:
@@ -1362,6 +1425,8 @@ def handle_check(
         probe_stripe_live=bool(getattr(args, "probe_stripe_live", False)),
     )
     return {
+        # Any FAIL makes the check exit nonzero; the report is printed in full either way.
+        "status": "not_ready" if payload["counts"]["fail"] else "success",
         "data": payload,
         "summary": {
             "ready": payload["ready"],
@@ -1451,7 +1516,8 @@ def handle_init(args, conn) -> dict[str, Any]:
     else:
         env_template = _ensure_env_template(dry_run=bool(args.dry_run))
 
-    categories = _seed_canonical_categories(conn, dry_run=bool(args.dry_run))
+    seeded = seed_standard_ledger(conn, dry_run=bool(args.dry_run))
+    categories, schedule_c_map = seeded["categories"], seeded["schedule_c_map"]
 
     if gateway:
         rules_file = {
@@ -1472,6 +1538,10 @@ def handle_init(args, conn) -> dict[str, Any]:
         )
     else:
         cli_lines.append(f"categories: created={categories['created']} updated={categories['updated']}")
+    cli_lines.append(
+        "schedule C lines: "
+        + ", ".join(f"TY{year} {'would_add' if args.dry_run else 'added'}={count}" for year, count in schedule_c_map.items())
+    )
 
     if gateway:
         cli_lines.append(".env template: skipped (server-managed)")
@@ -1492,6 +1562,7 @@ def handle_init(args, conn) -> dict[str, Any]:
             "dry_run": bool(args.dry_run),
             "env_template": env_template,
             "categories": categories,
+            "schedule_c_map": {str(year): count for year, count in schedule_c_map.items()},
             "rules_file": rules_file,
             "expected_categories": len(CANONICAL_CATEGORIES),
         },

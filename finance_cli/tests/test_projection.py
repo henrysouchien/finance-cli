@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import uuid
+from datetime import date
 from argparse import Namespace
 from pathlib import Path
 
 import pytest
 
 from finance_cli.commands import projection_cmd
+from finance_cli.commands.common import complete_months_window
 from finance_cli.db import connect, initialize_database
 
 
@@ -52,14 +54,10 @@ def _seed_transaction(conn, *, account_id, amount_cents, date="2026-02-15",
 
 
 def _last_complete_month_midpoints(conn) -> list[str]:
-    row = conn.execute(
-        """
-        SELECT date('now', 'start of month', '-3 months', '+14 days') AS month_1,
-               date('now', 'start of month', '-2 months', '+14 days') AS month_2,
-               date('now', 'start of month', '-1 month', '+14 days') AS month_3
-        """
-    ).fetchone()
-    return [str(row["month_1"]), str(row["month_2"]), str(row["month_3"])]
+    """The 15th of each of the three complete months before the product's (local) current month."""
+    start = date.fromisoformat(complete_months_window(3)[0])
+    index = start.year * 12 + start.month - 1
+    return [date((index + n) // 12, (index + n) % 12 + 1, 15).isoformat() for n in range(3)]
 
 
 def test_projection_empty_db(db_path: Path) -> None:

@@ -16,6 +16,7 @@ from finance_cli.commands import biz_cmd, tax_cmd
 from finance_cli.db import connect, initialize_database
 from finance_cli.exceptions import ValidationError
 from finance_cli.tests.test_tax_doc_cmd import _import, _payload, _write_pdf
+from finance_cli.tests._tax_review_fixtures import agency_record
 
 
 YEAR = 2025
@@ -135,9 +136,9 @@ def _seed_payment(conn, row_id, *, verification="agency_record", designated=1, o
     conn.execute(
         "INSERT INTO tax_payments "
         "(id, tax_year, jurisdiction, kind, amount_cents, paid_on, designated_year, "
-        "verification, designation_verified, origin) "
-        "VALUES (?, 2025, 'US-FED', 'estimated', 25000, '2025-04-15', 2025, ?, ?, ?)",
-        (row_id, verification, designated, origin),
+        "verification, designation_verified, origin, evidence_sha256) "
+        "VALUES (?, 2025, 'US-FED', 'estimated', 25000, '2025-04-15', 2025, ?, ?, ?, ?)",
+        (row_id, verification, designated, origin, agency_record(conn)),
     )
 
 
@@ -285,6 +286,21 @@ def test_post_freeze_profile_edit_is_distinguished_from_ledger_edit(db_path, rul
     assert result["payload_changed"] is True
 
 
+def test_closeout_only_answer_after_a_freeze_leaves_the_snapshot_current(db_path, rules_path):
+    with connect(db_path) as conn:
+        _seed_ledger(conn)
+        frozen = _freeze(conn, rules_path)
+        tax_profile.set_fact(conn, YEAR, "payments.estimated_payments_made", False, status="attested", source="user")
+        conn.commit()
+        closeout_only = tax_bridge.verify_filing_snapshot(conn, frozen["snapshot"]["id"], rules_path=rules_path)
+        # Schedule C line I is on the return, so its answer is part of what the snapshot hashes.
+        tax_profile.set_fact(conn, YEAR, "business.payments_requiring_1099", False, status="attested", source="user")
+        conn.commit()
+        on_return = tax_bridge.verify_filing_snapshot(conn, frozen["snapshot"]["id"], rules_path=rules_path)
+    assert (closeout_only["status"], closeout_only["profile_changed"]) == ("current", False)
+    assert (on_return["status"], on_return["profile_changed"]) == ("stale", True)
+
+
 def test_active_filing_ruling_is_emitted_directly_without_adjustment_copy(db_path, rules_path):
     with connect(db_path) as conn:
         _seed_ledger(conn)
@@ -429,13 +445,14 @@ def test_cli_output_formats_produce_same_hash_and_markdown(db_path, rules_path, 
         _seed_ledger(conn)
         _enable_prep(conn)
     hashes = []
-    for output_format in ("json", "md", "both"):
-        assert main(["tax", "filing-export", "--year", str(YEAR), "--output-format", output_format]) == 0
+    # An explicit --format json keeps the envelope for md, before or after --output-format.
+    for argv in (["--output-format", "json"], ["--format", "json", "--output-format", "md"],
+                 ["--output-format", "md", "--format", "json"], ["--output-format", "both"]):
+        assert main(["tax", "filing-export", "--year", str(YEAR), *argv]) == 0
         result = json.loads(capsys.readouterr().out)
         assert result["status"] == "success"
         hashes.append(result["data"]["snapshot"]["sha256"])
-        if output_format in {"md", "both"}:
-            assert "Schedule C" in result["cli_report"]
+        assert "Schedule C" in result["cli_report"]
     assert len(set(hashes)) == 1
 
 
@@ -502,6 +519,57 @@ def test_only_approved_manual_adjustments_change_filing_lines_and_proposals_warn
                for warning in payload["warnings"] if isinstance(warning, dict))
 
 
+def test_business_income_tax_payment_is_excluded_from_schedule_c_without_a_blocker(db_path, rules_path):
+    with connect(db_path) as conn:
+        _seed_ledger(conn)
+        conn.execute("UPDATE transactions SET use_type = 'Personal' WHERE id IN ('unclassified', 'unmapped')")
+        conn.execute("INSERT OR IGNORE INTO categories (id, name) VALUES ('export-taxes', 'Taxes')")
+        taxes = conn.execute("SELECT id FROM categories WHERE name = 'Taxes'").fetchone()["id"]
+        _txn(conn, "irs-estimated", -15_000, taxes, description="IRS USATAXPYMT")
+        conn.commit()
+        payload = tax_bridge.build_filing_export(conn, YEAR, rules_path=rules_path)
+    assert payload["blockers"] == []
+    assert "irs-estimated" in payload["schedule_c"]["excluded"]["row_ids"]
+    assert all("irs-estimated" not in line["row_ids"] for line in _export_lines(payload).values())
+
+
+def test_a_preview_names_the_frozen_snapshot_it_matches_and_show_prints_the_frozen_payload(db_path, capsys):
+    with connect(db_path) as conn:
+        _seed_ledger(conn)
+        conn.execute("UPDATE transactions SET use_type = 'Personal' WHERE id IN ('unclassified', 'unmapped')")
+        conn.commit()
+        _enable_prep(conn)
+    preview = ["tax", "filing-export", "--year", str(YEAR)]
+    assert main(preview) == 0
+    before = json.loads(capsys.readouterr().out)["data"]
+    assert before["snapshot"]["frozen"] is False and before["snapshot"]["id"] is None
+    assert before["snapshot"]["matches_frozen"] is None and before["snapshot"]["frozen_payload_command"] is None
+    assert before["next"] == f"finance_cli tax filing-export --year {YEAR} --freeze"
+
+    assert main([*preview, "--freeze"]) == 0
+    frozen = json.loads(capsys.readouterr().out)["data"]
+    snapshot_id = frozen["snapshot"]["id"]
+    assert frozen["snapshot"] == {"id": snapshot_id, "sha256": frozen["meta"]["sha256"], "version": 1, "frozen": True}
+
+    show = f"finance_cli tax filing-export --show {snapshot_id}"
+    assert main(preview) == 0
+    after = json.loads(capsys.readouterr().out)["data"]
+    assert after["snapshot"]["matches_frozen"] == {"id": snapshot_id, "version": 1}
+    assert after["snapshot"]["frozen_payload_command"] == show and after["next"] == show
+    assert main([*preview, "--format", "cli"]) == 0
+    assert (f"preview, not frozen; identical to frozen snapshot {snapshot_id} (version 1); its frozen payload: {show}"
+            in capsys.readouterr().out)
+
+    assert main(show.split()[1:]) == 0
+    shown = json.loads(capsys.readouterr().out)["data"]
+    assert shown["snapshot"]["id"] == snapshot_id and shown["entry_payload"] == frozen["entry_payload"]
+    assert shown["next"] == f"finance_cli tax filing-export --verify {snapshot_id}"
+    assert main([*show.split()[1:], "--format", "cli"]) == 0
+    text = capsys.readouterr().out
+    assert text.startswith(f"Frozen snapshot {snapshot_id} (version 1) TY{YEAR}: {frozen['meta']['sha256']}")
+    assert "Schedule C line 8: Advertising" in text and "$90.00" in text
+
+
 def test_clean_freezes_need_no_override_and_append_versioned_snapshots(db_path, rules_path):
     with connect(db_path) as conn:
         _seed_ledger(conn)
@@ -557,6 +625,72 @@ def test_output_directory_both_writes_canonical_json_and_matching_markdown(db_pa
     assert markdown_file.read_text(encoding="utf-8") == saved["markdown"] == envelope["cli_report"]
     assert "Schedule C" in saved["markdown"]
     jsonschema.Draft202012Validator(json.loads(SCHEMA_PATH.read_text())).validate(saved)
+
+
+def test_other_expenses_carry_their_part_v_rows_into_the_payload_and_the_cli(db_path, capsys):
+    """Line 27b lists Part V: one description (the category name) and amount per category mapped to other expenses."""
+    with connect(db_path) as conn:
+        _seed_ledger(conn)
+        conn.execute("UPDATE transactions SET use_type = 'Personal' WHERE id IN ('unclassified', 'unmapped')")
+        conn.executemany("INSERT INTO categories (id, name, is_income) VALUES (?, ?, 0)",
+                         [("export-software", "Software & Tools"), ("export-training", "Education & Training")])
+        conn.executemany(
+            "INSERT INTO schedule_c_map (id, category_id, schedule_c_line, line_number, deduction_pct, tax_year) "
+            "VALUES (?, ?, 'Other expenses', '27b', 1.0, ?)",
+            [("export-map-software", "export-software", YEAR), ("export-map-training", "export-training", YEAR)])
+        _txn(conn, "saas-a", -26_400, "export-software")
+        _txn(conn, "saas-b", -31_200, "export-software")
+        _txn(conn, "course", -27_500, "export-training")
+        conn.commit()
+        _enable_prep(conn)
+        payload = tax_bridge.build_filing_export(conn, YEAR)
+    entry = next(item for item in payload["entry_payload"] if item["entry_key"] == "schedule_c.line_27b")
+    assert entry["amount_cents"] == 85_100
+    assert [(row["label"], row["amount_cents"], row["source_ids"]) for row in entry["statement_rows"]] == [
+        ("Software & Tools", 57_600, ["saas-a", "saas-b"]), ("Education & Training", 27_500, ["course"])]
+    jsonschema.Draft202012Validator(json.loads(SCHEMA_PATH.read_text())).validate(payload)
+    assert main(["tax", "filing-export", "--year", str(YEAR), "--format", "cli"]) == 0
+    text = capsys.readouterr().out
+    lines = text.splitlines()
+    at = next(index for index, line in enumerate(lines) if line.lstrip().startswith("schedule_c.line_27b"))
+    assert "Part V: Software & Tools" in lines[at + 1] and "$576.00" in lines[at + 1]
+    assert "Part V: Education & Training" in lines[at + 2] and "$275.00" in lines[at + 2]
+
+
+def test_markdown_and_cli_name_the_payer_of_each_form_box(db_path, tmp_path, capsys):
+    """Two forms of one type read apart: each box line names the payer the form was imported from."""
+    with connect(db_path) as conn:
+        _seed_ledger(conn)
+        _enable_prep(conn)
+        _import(conn, _write_pdf(tmp_path / "broker.pdf"), _payload(issuer_name="Test Broker LLC"))
+        conn.commit()
+    assert main(["tax", "filing-export", "--year", str(YEAR), "--output-format", "md"]) == 0
+    markdown = capsys.readouterr().out
+    assert "| 1099-DIV from Test Broker LLC box 1a (page 1) | $100.00 |" in markdown
+    assert main(["tax", "filing-export", "--year", str(YEAR), "--format", "cli"]) == 0
+    assert "1099-DIV from Test Broker LLC box 1b (page 1)" in capsys.readouterr().out
+
+
+def test_freeze_cli_lists_each_entry_key_and_amount_and_markdown_reads_in_dollars(db_path, capsys):
+    with connect(db_path) as conn:
+        _seed_ledger(conn)
+        conn.execute("UPDATE transactions SET use_type = 'Personal' WHERE id IN ('unclassified', 'unmapped')")
+        conn.commit()
+        _enable_prep(conn)
+    assert main(["tax", "filing-export", "--year", str(YEAR), "--freeze", "--format", "cli"]) == 0
+    frozen = capsys.readouterr().out
+    assert main(["tax", "filing-export", "--year", str(YEAR), "--output-format", "md"]) == 0
+    markdown = capsys.readouterr().out
+    assert markdown.startswith(f"# Filing export — TY{YEAR}\n"), markdown
+    lines = (("schedule_c.line_1", "Schedule C line 1: Gross receipts or sales", "$2,000.00"),
+             ("schedule_c.line_8", "Schedule C line 8: Advertising", "$90.00"),
+             ("schedule_c.line_24b", "Schedule C line 24b: Deductible meals", "$35.02"))
+    for key, label, amount in lines:
+        frozen_line = next(row for row in frozen.splitlines() if label in row)
+        assert frozen_line.split()[0] == key and amount in frozen_line, frozen_line
+        assert amount in next(row for row in markdown.splitlines() if label in row)
+    assert "schedule_c.line_" not in markdown and "200000" not in markdown + frozen
+    assert "frozen snapshot tfs_" in frozen
 
 
 def _filing_ruling(conn, ruling_id, *, contains, category="export-advertising", line=None, bp=10_000,

@@ -13,6 +13,7 @@ Primary references:
 from __future__ import annotations
 
 import json
+import importlib.util
 import logging
 import os
 import re
@@ -292,12 +293,8 @@ def _touch_item_cooldown(
 
 
 def _has_plaid_sdk() -> bool:
-    try:
-        import plaid  # noqa: F401
-
-        return True
-    except Exception:
-        return False
+    # Presence only: importing plaid pulls in urllib3, which opens a socket at import time.
+    return importlib.util.find_spec("plaid") is not None
 
 
 def _has_boto3() -> bool:

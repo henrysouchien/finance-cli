@@ -260,6 +260,39 @@ def test_surplus_no_savings_goal_fires_when_surplus_above_threshold_and_efund_bu
     assert intervention.action.params == {"name": "coach_savings_goal"}
 
 
+def test_surplus_counts_uncategorized_spending(db_path: Path) -> None:
+    with connect(db_path) as conn:
+        savings_id = _seed_account(conn, account_type="savings", balance_current_cents=1_200_000)
+        _seed_balance_snapshot(
+            conn,
+            account_id=savings_id,
+            snapshot_date="2026-06-15",
+            balance_current_cents=1_200_000,
+        )
+        _seed_essentials(
+            conn,
+            monthly_cents=380_000,
+            months=("2026-03-05", "2026-04-05", "2026-05-05"),
+        )
+        income_account_id = _seed_monthly_income(
+            conn,
+            month_amounts={"2026-04": 600_000, "2026-05": 600_000, "2026-06": 600_000},
+        )
+        _seed_transaction(
+            conn,
+            account_id=income_account_id,
+            amount_cents=-4_100,
+            txn_date="2026-06-01",
+            description="not yet categorized",
+        )
+
+        intervention = evaluate_cash_flow_surplus_no_savings_goal(conn, build_context(conn, now=NOW))
+
+    # $18,000 income - $7,600 rent in the window - the $41 uncategorized outflow.
+    assert intervention is not None
+    assert "90-day net cash flow: $10,359.00" in intervention.detail_bullets
+
+
 def test_surplus_no_savings_goal_does_not_fire_when_efund_coverage_below_three_months(
     db_path: Path,
 ) -> None:

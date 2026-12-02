@@ -110,6 +110,21 @@ def map_plaid_pfc_to_category(personal_finance_category: dict | None) -> tuple[s
     return mapped, False
 
 
+def source_label_is_payment(conn: sqlite3.Connection, label: str | None, rules: UserRules) -> bool | None:
+    """Whether a provider's own label for a row (``source_category``: a CSV's Category, a Plaid PFC ``detailed``) says
+    the row is a payment or transfer: True, False when it names another category (a card refund labelled Shopping),
+    None when the label is absent or maps to no ledger category."""
+    text = str(label or "").strip()
+    if not text:
+        return None
+    primary = next((key for key in PFC_PRIMARY_MAP if text.startswith(key)), None) if text.isupper() else None
+    if primary is not None:
+        name, is_payment = map_plaid_pfc_to_category({"primary": primary, "detailed": text})
+        return True if is_payment else (False if name else None)
+    category_id = category_for_source_label(conn, text, rules)
+    return None if category_id is None else _is_payments_category(conn, category_id)
+
+
 def lookup_category_mapping(
     conn: sqlite3.Connection,
     source_category: str,

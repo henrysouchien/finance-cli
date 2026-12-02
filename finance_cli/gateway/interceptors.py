@@ -9,7 +9,6 @@ import re
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from datetime import date
 from typing import Any, DefaultDict
 
 from agent_gateway.tool_dispatcher import InterceptContext, InterceptDecision, ToolInterceptor
@@ -96,14 +95,15 @@ TAX_REVIEW_GATE_TOOL_NAMES = frozenset({"tax_handoff", "send_handoff", "mark_rea
 TAX_REVIEW_GATE_ACTIONS = frozenset({"send_handoff", "mark_ready"})
 
 
-def _resolve_default_tax_year(today: date | None = None) -> int:
+def _resolve_default_tax_year() -> int:
     """The prep year the gate checks when a call names none; without shipped tables, the same year rule."""
-    from finance_cli.advisory.tax_tables import UnsupportedTaxYear, default_prep_year, last_completed_year
+    from finance_cli.advisory.tax_tables import UnsupportedTaxYear
+    from finance_cli.commands.common import default_prep_year, last_completed_year
 
     try:
-        return int(default_prep_year(today))
+        return int(default_prep_year())
     except UnsupportedTaxYear:
-        return last_completed_year(today)
+        return last_completed_year()
 
 
 # Gateway-executed judgment capability slot; the operation owns this, callers pass the name.

@@ -103,6 +103,23 @@ def test_apply_50pct_split_reports_half_in_schedule_c(tmp_path, monkeypatch, cap
     assert again["data"]["would_change"] == 0
 
 
+def test_preview_cli_lists_each_transaction_it_would_change(tmp_path, monkeypatch, capsys):
+    db_path = _setup(tmp_path)
+    monkeypatch.setenv("FINANCE_CLI_DB", str(db_path))
+    with connect(db_path) as conn:
+        _insert_ruling(conn, "r-phone")
+        conn.commit()
+
+    assert main(["rulings", "preview", "--year", "2025", "--format", "cli"]) == 0
+    out = capsys.readouterr().out
+
+    assert "would change 1 transaction(s)" in out
+    row = next(line for line in out.splitlines() if line.strip().startswith("t1 "))
+    assert "2025-03-01" in row and "Phone Co" in row and "-100.01" in row
+    assert "category none, use none -> category Utilities, use Business" in row
+    assert "(rule: Phone)" in row
+
+
 def _insert_ruling(conn, rid, **over):
     vals = {"id": rid, "label": "Phone", "status": "active", "match_scope": "vendor",
             "match_spec": '{"description_contains":["phone"]}', "category_id": "cat-util",

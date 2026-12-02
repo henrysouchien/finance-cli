@@ -12,6 +12,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -3514,17 +3515,23 @@ def test_a_failing_tier1_sync_is_shown_in_status_and_clears_by_itself(
 
 
 class _ThreadStub:
-    """Session stand-in for one supervisor thread at a time; ``boom`` names the call that raises once."""
+    """Session stand-in for one supervisor thread at a time; ``boom`` names the call that raises once.
 
-    def __init__(self, boom: str) -> None:
+    ``changed`` is notified on every call, so the test waits on what the thread did, not on a clock."""
+
+    def __init__(self, boom: str, changed: threading.Condition) -> None:
         self.boom = boom
+        self.changed = changed
         self.calls: dict[str, int] = {}
         self.state_dir = None
         self.replica_lease_expires_at = None
 
     def _call(self, name: str):
-        self.calls[name] = self.calls.get(name, 0) + 1
-        if name == self.boom and self.calls[name] == 1:
+        with self.changed:
+            self.calls[name] = self.calls.get(name, 0) + 1
+            first = self.calls[name] == 1
+            self.changed.notify_all()
+        if name == self.boom and first:
             raise RuntimeError(f"{name} exploded")
 
     def lease_live(self) -> bool:
@@ -3549,6 +3556,29 @@ class _ThreadStub:
         self._call("tier1_tick")
 
 
+class _RecordingFaults(supervisor._Faults):
+    """``_Faults`` that keeps every record and clear in order and notifies ``changed`` on each. A fault the next
+    clean iteration clears lasts one tick; polling ``reasons()`` can miss it, the history cannot."""
+
+    def __init__(self, changed: threading.Condition) -> None:
+        super().__init__()
+        self.changed = changed
+        self.history: list[tuple[str, str, str]] = []
+
+    def record(self, where: str, failure: BaseException | str) -> None:
+        super().record(where, failure)
+        text = failure if isinstance(failure, str) else f"{type(failure).__name__}: {failure}"
+        with self.changed:
+            self.history.append(("record", where, text))
+            self.changed.notify_all()
+
+    def clear(self, where: str) -> None:
+        super().clear(where)
+        with self.changed:
+            self.history.append(("clear", where, ""))
+            self.changed.notify_all()
+
+
 @pytest.mark.parametrize(
     ("thread", "boom"),
     [("heartbeat", "heartbeat_call_timeout"), ("tier-1 sidecar sync", "tier1_tick"), ("lease guard", "lease_live")],
@@ -3556,10 +3586,9 @@ class _ThreadStub:
 def test_an_exception_inside_a_supervisor_thread_is_recorded_and_the_thread_keeps_running(
     tmp_path: Path, thread: str, boom: str
 ) -> None:
-    import threading
-
-    session = _ThreadStub(boom)
-    faults = supervisor._Faults()
+    changed = threading.Condition()
+    session = _ThreadStub(boom, changed)
+    faults = _RecordingFaults(changed)
     cfg = SimpleNamespace(heartbeat_seconds=0.2, tier1_interval_seconds=0.05)
     if thread == "lease guard":
         runner = supervisor._LeaseGuard(session, {}, threading.Lock(), faults)
@@ -3567,13 +3596,25 @@ def test_an_exception_inside_a_supervisor_thread_is_recorded_and_the_thread_keep
     else:
         runner = supervisor._ReplicationWorker(session, cfg, faults)
         threads = list(runner._threads)
+
+    def until(predicate, what: str) -> None:
+        # Woken by each call and each fault change; the bound only stops a hung thread from hanging the run.
+        with changed:
+            assert changed.wait_for(predicate, timeout=120), f"{thread}: never {what}"
+
+    def recorded_then_cleared() -> bool:
+        events = [(kind, text) for kind, where, text in faults.history if where == thread]
+        first = next((index for index, (kind, _) in enumerate(events) if kind == "record"), None)
+        return first is not None and ("clear", "") in events[first + 1 :]
+
     runner.start()
     try:
-        _wait_for(lambda: any(thread in reason for reason in faults.reasons()), 5, f"{thread} fault recorded")
-        assert f"RuntimeError: {boom} exploded" in " ".join(faults.reasons())
-        _wait_for(lambda: session.calls.get(boom, 0) >= 3, 5, f"{thread} still iterating")
+        until(lambda: any(kind == "record" and where == thread for kind, where, _ in faults.history), "recorded the fault")
+        assert [text for kind, where, text in faults.history if kind == "record"] == [f"RuntimeError: {boom} exploded"]
+        until(lambda: session.calls.get(boom, 0) >= 3, "kept iterating")
         assert all(t.is_alive() for t in threads)
-        _wait_for(lambda: not faults.reasons(), 5, f"{thread} fault cleared by a clean iteration")
+        until(recorded_then_cleared, "cleared the fault after a clean iteration")
+        assert faults.reasons() == []
     finally:
         runner.stop()
 

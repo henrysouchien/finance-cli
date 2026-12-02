@@ -103,6 +103,11 @@ def _artifact(row) -> dict[str, Any]:
     return result
 
 
+def artifact_rel_path(sha256: str, name: str) -> str:
+    """Where a stored artifact's bytes live under the data directory: ``uploads/artifacts/<sha256>/<name>``."""
+    return f"uploads/artifacts/{sha256}/{name}"
+
+
 def _record(*, sha256, rel_path, name, size_bytes, magic, metadata=None, producer="agent") -> dict[str, Any]:
     _digest(sha256)
     _name(name)
@@ -124,14 +129,45 @@ def _record(*, sha256, rel_path, name, size_bytes, magic, metadata=None, produce
     }
 
 
+def _integrity(artifact: Mapping[str, Any]) -> dict[str, Any]:
+    """Check an artifact's stored bytes against its index row: where they are and which check fails first.
+
+    ``path_state`` is ``present``, ``missing``, ``unreadable`` or ``outside_storage``; ``problem`` is the first
+    failure (``None`` when the bytes match the indexed size, content type and sha256).
+    """
+    report: dict[str, Any] = {
+        "rel_path": artifact["rel_path"], "path_state": "present",
+        "size_bytes_found": None, "magic_found": None, "sha256_found": None, "bytes_match": False, "problem": None,
+    }
+    try:
+        path = _local_path(artifact["rel_path"])
+    except ValueError as exc:
+        return {**report, "path_state": "outside_storage", "problem": str(exc)}
+    try:
+        data = path.read_bytes()
+    except (OSError, RuntimeError):
+        state = "unreadable" if path.exists() else "missing"
+        return {**report, "path_state": state, "problem": f"artifact bytes unavailable: {artifact['rel_path']}"}
+    report.update(size_bytes_found=len(data), sha256_found=hashlib.sha256(data).hexdigest())
+    try:
+        report["magic_found"] = artifact_magic(data, artifact["name"])
+        magic_problem = None if report["magic_found"] == artifact["magic"] else "artifact integrity: magic mismatch"
+    except ValueError as exc:
+        magic_problem = str(exc)
+    if report["size_bytes_found"] != artifact["size_bytes"]:
+        report["problem"] = "artifact integrity: size_bytes mismatch"
+    elif magic_problem is not None:
+        report["problem"] = magic_problem
+    elif report["sha256_found"] != artifact["sha256"]:
+        report["problem"] = "artifact integrity: sha256 mismatch"
+    report["bytes_match"] = report["problem"] is None
+    return report
+
+
 def _verify(conn, artifact: Mapping[str, Any]) -> None:
-    data = read_artifact_bytes(conn, artifact)
-    if len(data) != artifact["size_bytes"]:
-        raise ValueError("artifact integrity: size_bytes mismatch")
-    if artifact_magic(data, artifact["name"]) != artifact["magic"]:
-        raise ValueError("artifact integrity: magic mismatch")
-    if hashlib.sha256(data).hexdigest() != artifact["sha256"]:
-        raise ValueError("artifact integrity: sha256 mismatch")
+    problem = _integrity(artifact)["problem"]
+    if problem is not None:
+        raise ValueError(problem)
 
 
 def register_artifact(conn, *, sha256: str, rel_path: str, name: str,
@@ -195,18 +231,81 @@ def _select(args, conn) -> dict[str, Any]:
 def handle_list(args, conn):
     rows = conn.execute("SELECT * FROM agent_artifacts ORDER BY created_at, id").fetchall()
     artifacts = [_artifact(row) for row in rows]
-    return {"data": {"artifacts": artifacts}, "summary": {"count": len(artifacts)}}
+    if artifacts:
+        lines = [f"agent artifact list: {len(artifacts)} indexed artifact(s)"]
+        for artifact in artifacts:
+            lines.append(
+                f"  {artifact['id']}  {artifact['created_at']}  {artifact['name']}  {artifact['size_bytes']} bytes  {artifact['magic']}"
+                f"  producer {artifact['producer']}  sha256 {artifact['sha256']}"
+            )
+    else:
+        lines = [
+            "agent artifact list: no artifacts indexed.",
+            "Next: finance_cli agent artifact put --file <path> --commit --reason '<reason>'",
+        ]
+    return {"data": {"artifacts": artifacts}, "summary": {"count": len(artifacts)}, "cli_report": "\n".join(lines)}
+
+
+def _artifact_lines(artifact: Mapping[str, Any]) -> list[str]:
+    """The indexed facts of one artifact, as the CLI shows them under a report's first line."""
+    return [
+        f"  name {artifact['name']}  {artifact['size_bytes']} bytes  {artifact['magic']}  producer {artifact['producer']}"
+        f"  created {artifact['created_at']}",
+        f"  sha256 {artifact['sha256']}",
+        f"  stored at {artifact['rel_path']} (in the finance data directory)",
+    ]
 
 
 def handle_show(args, conn):
-    return {"data": {"artifact": _select(args, conn)}}
+    artifact = _select(args, conn)
+    lines = [
+        f"agent artifact show: {artifact['id']}",
+        *_artifact_lines(artifact),
+        f"  metadata {json.dumps(artifact['metadata'], sort_keys=True)}",
+        f"Next: finance_cli agent artifact verify --id {artifact['id']}",
+    ]
+    return {"data": {"artifact": artifact}, "cli_report": "\n".join(lines)}
+
+
+_PATH_STATES = {
+    "present": "present",
+    "missing": "missing: no file at that path",
+    "unreadable": "present but unreadable",
+    "outside_storage": "outside the artifact storage directory",
+}
 
 
 def handle_verify(args, conn):
+    """Re-read the stored bytes and check them against the index (size, content type, sha256)."""
     artifact = _select(args, conn)
-    _verify(conn, artifact)
+    integrity = _integrity(artifact)
+    path_state = _PATH_STATES[integrity["path_state"]]
+    if not integrity["bytes_match"]:
+        verify = f"finance_cli agent artifact verify --id {artifact['id']}"
+        raise ValidationError(
+            f"agent artifact verify: the stored bytes do NOT match the index for {artifact['id']} "
+            f"({artifact['name']}, sha256 {artifact['sha256']}): {integrity['problem']}; "
+            f"stored at {artifact['rel_path']} ({path_state})",
+            error_code="artifact_integrity_failed",
+            next_steps=[
+                f"Restore the original file (the download or a backup) to {artifact['rel_path']} in the finance data "
+                f"directory, then check again: {verify}",
+                "If no tax document or evidence references it, index it again from the original file: "
+                f"finance_cli agent artifact delete --id {artifact['id']} --commit --reason '<why>', then "
+                "finance_cli agent artifact put --file '<original file>' --commit --reason '<why>'",
+            ],
+            context={"artifact_id": artifact["id"], "integrity": integrity},
+        )
     artifact["verified"] = True
-    return {"data": {"artifact": artifact, "verified": True}}
+    lines = [
+        f"agent artifact verify: the stored bytes match the index for {artifact['id']}",
+        *_artifact_lines(artifact)[:2],
+        f"  stored at {artifact['rel_path']} ({path_state}); size, content type and sha256 all match",
+    ]
+    return {
+        "data": {"artifact": artifact, "verified": True, "integrity": integrity},
+        "cli_report": "\n".join(lines),
+    }
 
 
 def _require_commit_reason(args):
@@ -258,7 +357,7 @@ def handle_put(args, conn):
                 _verify(conn, artifact)
                 accepted.append({**artifact, "existing": True})
                 continue
-            rel_path = f"uploads/artifacts/{sha256}/{name}"
+            rel_path = artifact_rel_path(sha256, name)
             _local_path(rel_path)
             record = _record(sha256=sha256, rel_path=rel_path, name=name,
                              size_bytes=len(data), magic=magic, metadata=metadata,
@@ -282,9 +381,9 @@ def handle_put(args, conn):
             command.extend(["--metadata", json.dumps(dict(metadata), sort_keys=True)])
         if _arg(args, "producer", "agent") != "agent":
             command.extend(["--producer", _arg(args, "producer")])
-        command.extend(["--commit", "--reason", reason or "…"])
-        return _result(plan, commit=bool(_arg(args, "commit", False)), extra=extra,
-                       next_command=shlex.join(command))
+        command.extend(["--commit", "--reason", reason or "<reason>"])
+        return _put_result(_result(plan, commit=bool(_arg(args, "commit", False)), extra=extra,
+                                   next_command=shlex.join(command)))
     backup_path = resolve_backup(conn)
     conn.execute("SAVEPOINT artifact_put")
     try:
@@ -300,7 +399,29 @@ def handle_put(args, conn):
         conn.execute("ROLLBACK TO artifact_put")
         conn.execute("RELEASE artifact_put")
         raise
-    return _result(plan, commit=True, batch_id=batch_id, backup_path=backup_path, extra=extra)
+    return _put_result(_result(plan, commit=True, batch_id=batch_id, backup_path=backup_path, extra=extra))
+
+
+def _put_result(result):
+    """``agent artifact put``'s result with a readable report of each file: stored, already indexed, or rejected."""
+    data = result["data"]
+    artifacts, rejected = data["artifacts"], data["rejected"]
+    new = sum(1 for artifact in artifacts if not artifact["existing"])
+    counts = f"{len(artifacts) - new} already indexed, {len(rejected)} rejected"
+    if data["dry_run"]:
+        head = f"[PREVIEW] agent artifact put: would store {new} new file(s); {counts}. Nothing saved."
+    elif data["batch_id"] is None:
+        head = f"agent artifact put: nothing new to store; {counts}."
+    else:
+        head = f"agent artifact put: stored {new} new file(s) as {data['batch_id']}; {counts}."
+    lines = [head]
+    for artifact in artifacts:
+        state = "indexed" if artifact["existing"] else ("new" if data["dry_run"] else "stored")
+        lines.append(f"  {state:<8} {artifact['name']}  {artifact['size_bytes']} bytes  sha256 {artifact['sha256']}")
+    lines.extend(f"  rejected {item['file']}: {item['reason']}" for item in rejected)
+    if data["next"] and new:
+        lines.append(f"Next: {data['next']}")
+    return {**result, "cli_report": "\n".join(lines)}
 
 
 def handle_delete(args, conn):
@@ -313,10 +434,17 @@ def handle_delete(args, conn):
         LedgerRowChange("agent_artifacts", artifact["id"], old=row)
     ])
     extra = {"artifact": artifact, "bytes_retained": True}
+    kept = f"its bytes stay at {artifact['rel_path']} for ledger undo and any sha256 reference"
     if not _arg(args, "commit", False):
-        return _result(plan, commit=False, extra=extra,
-                       next_command=shlex.join(["finance_cli", "agent", "artifact", "delete",
-                                                "--id", artifact["id"], "--commit", "--reason", reason or "…"]))
+        next_command = shlex.join(["finance_cli", "agent", "artifact", "delete",
+                                   "--id", artifact["id"], "--commit", "--reason", reason or "<reason>"])
+        result = _result(plan, commit=False, extra=extra, next_command=next_command)
+        lines = [
+            f"[PREVIEW] agent artifact delete: would remove the index entry {artifact['id']}; {kept}. Nothing saved.",
+            *_artifact_lines(artifact)[:2],
+            f"Next: {next_command}",
+        ]
+        return {**result, "cli_report": "\n".join(lines)}
     from .ledger_guard import commit_plan
     try:
         payload = commit_plan(conn, plan, extra=extra)
@@ -324,11 +452,16 @@ def handle_delete(args, conn):
         if str(exc) != "artifact_referenced":
             raise
         raise ValidationError(
-            "Artifact is referenced by tax documents or source evidence; cannot delete its byte index",
+            "Artifact is referenced by tax documents, source evidence or a transaction's linked evidence; cannot delete its byte index",
             error_code="artifact_referenced",
+            next_steps=[f"finance_cli agent artifact show --id {artifact['id']}"],
             context={"artifact_id": artifact["id"], "sha256": artifact["sha256"]},
         ) from exc
-    return {"data": payload, "summary": {"dry_run": False, "would_change": 1}}
+    lines = [
+        f"agent artifact delete: removed the index entry {artifact['id']} as {payload['batch_id']}; {kept}.",
+        *_artifact_lines(artifact)[:2],
+    ]
+    return {"data": payload, "summary": {"dry_run": False, "would_change": 1}, "cli_report": "\n".join(lines)}
 
 
 def register(agent_sub, format_parent) -> None:

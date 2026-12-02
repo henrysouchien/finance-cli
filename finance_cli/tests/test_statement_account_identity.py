@@ -235,6 +235,52 @@ def test_old_statement_is_history_not_the_current_balance(db: Path) -> None:
     assert account["balance_current_cents"] == 900_000
 
 
+def _bofa_export(path: Path, rows: list[tuple[str, str, str, str]], *, opening: str) -> Path:
+    lines = [
+        "Description,,Summary Amt.",
+        f'Beginning balance as of {rows[0][0]},,"{opening}"',
+        "",
+        "Date,Description,Amount,Running Bal.",
+        f'{rows[0][0]},Beginning balance as of {rows[0][0]},,"{opening}"',
+        *(f'{date},"{description}","{amount}","{balance}"' for date, description, amount, balance in rows),
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_bank_export_stating_its_balance_sets_the_checking_balance(db: Path, tmp_path: Path) -> None:
+    october = _bofa_export(
+        tmp_path / "bofa_stmt_2026_10.csv",
+        [
+            ("10/05/2026", "PAYROLL DIRECT DEP OCT", "2,000.00", "3,000.00"),
+            ("10/12/2026", "UTILITY CO BILL", "-120.55", "2,879.45"),
+            ("10/20/2026", "RENT PAYMENT ONLINE", "-725.00", "2,154.45"),
+        ],
+        opening="1,000.00",
+    )
+    september = _bofa_export(
+        tmp_path / "bofa_stmt_2026_09.csv",
+        [("09/15/2026", "PAYROLL DIRECT DEP SEP", "500.00", "1,000.00")],
+        opening="500.00",
+    )
+    with connect(db) as conn:
+        report = importers.import_csv(conn, october, "Bank of America")
+        account = conn.execute("SELECT id, account_type, balance_current_cents FROM accounts").fetchone()
+        assert report.reconcile_status == "matched"
+        assert (account["account_type"], account["balance_current_cents"]) == ("checking", 215_445)
+
+        # An older export is history at its date; the newer balance stays current.
+        importers.import_csv(conn, september, "Bank of America")
+        balance = conn.execute("SELECT balance_current_cents FROM accounts").fetchone()["balance_current_cents"]
+        snapshots = conn.execute(
+            "SELECT snapshot_date, balance_current_cents FROM balance_snapshots WHERE account_id = ? "
+            "ORDER BY snapshot_date",
+            (account["id"],),
+        ).fetchall()
+    assert balance == 215_445
+    assert [tuple(row) for row in snapshots] == [("2026-09-15", 100_000), ("2026-10-20", 215_445)]
+
+
 def test_csv_import_reads_rules_and_existing_rows_once_per_batch(db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # 60,000 rows took ~282 s when every row re-read rules.yaml and rescanned its account.
     calls = {"rules": 0, "signatures": 0}

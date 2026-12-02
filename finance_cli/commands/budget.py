@@ -472,45 +472,53 @@ def handle_forecast(args, conn: sqlite3.Connection) -> dict[str, Any]:
             item["actual_cents"] = None
         item["budget"] = cents_to_dollars(item["budget_cents"])
         item["actual"] = None if item["actual_cents"] is None else cents_to_dollars(item["actual_cents"])
-        # The engine leaves the forecast null when the data reaches neither today nor the month's end.
+        # The engine leaves the forecast null when ``month_pace_ready`` is false.
         item["forecast"] = None if item["forecast_cents"] is None else cents_to_dollars(item["forecast_cents"])
         item["forecast_over_budget"] = (
             None if item["forecast_over_budget_cents"] is None else cents_to_dollars(item["forecast_over_budget_cents"])
         )
         out.append(item)
 
-    def _forecast_text(cents: int | None) -> str:
+    def _money(cents: int | None) -> str:
         return "—" if cents is None else f"{cents_to_dollars(cents):.2f}"
+
+    def _figure(forecast_cents: int | None, spent_cents: int | None) -> str:
+        # Without a forecast the line states what was spent so far; the month note says why.
+        return f"spent={_money(spent_cents)}" if forecast_cents is None else f"forecast={_money(forecast_cents)}"
 
     groups: dict[str, dict[str, Any]] = {}
     group_children: dict[str, list[dict[str, Any]]] = {}
     for row in out:
         group_name = str(row["group_name"])
-        groups.setdefault(group_name, {"budget_cents": 0, "forecast_cents": 0})
+        groups.setdefault(group_name, {"budget_cents": 0, "forecast_cents": 0, "spent_cents": 0})
         groups[group_name]["budget_cents"] += int(row["budget_cents"])
-        if row["forecast_cents"] is None:
-            groups[group_name]["forecast_cents"] = None
-        elif groups[group_name]["forecast_cents"] is not None:
-            groups[group_name]["forecast_cents"] += int(row["forecast_cents"])
+        for key, value in (("forecast_cents", row["forecast_cents"]), ("spent_cents", row["actual_cents"])):
+            if value is None:
+                groups[group_name][key] = None
+            elif groups[group_name][key] is not None:
+                groups[group_name][key] += abs(int(value))
         group_children.setdefault(group_name, []).append(row)
 
     sorted_groups = sorted(
         groups.items(),
-        key=lambda item: (-abs(item[1]["forecast_cents"] or 0), item[0]),
+        key=lambda item: (-abs(item[1]["forecast_cents"] or item[1]["spent_cents"] or 0), item[0]),
     )
     cli_lines: list[str] = []
     for group_name, totals in sorted_groups:
         budget_cents = int(totals["budget_cents"])
         cli_lines.append(
-            f"{group_name}: forecast={_forecast_text(totals['forecast_cents'])} "
+            f"{group_name}: {_figure(totals['forecast_cents'], totals['spent_cents'])} "
             f"budget={cents_to_dollars(budget_cents):.2f}"
         )
         children = group_children[group_name]
         if len(children) == 1 and children[0]["category_name"] == group_name:
             continue
-        for child in sorted(children, key=lambda r: (-abs(r["forecast_cents"] or 0), str(r["category_name"]))):
+        for child in sorted(
+            children, key=lambda r: (-abs(r["forecast_cents"] or r["actual_cents"] or 0), str(r["category_name"]))
+        ):
             cli_lines.append(
-                f"  {child['category_name']}: forecast={_forecast_text(child['forecast_cents'])} "
+                f"  {child['category_name']}: "
+                f"{_figure(child['forecast_cents'], None if child['actual_cents'] is None else abs(child['actual_cents']))} "
                 f"budget={child['budget']:.2f}"
             )
 
@@ -575,8 +583,6 @@ def handle_alerts(args, conn: sqlite3.Connection) -> dict[str, Any]:
     lines: list[str] = [f"Budget Alerts - {month_label}{span_text}"]
     if note:
         lines.append(note)
-    if result.get("low_confidence") and result["pace_ready"]:
-        lines.append("Run-rate confidence is low (day 1-2 of month).")
 
     over_rows = [row for row in out_alerts if row.get("severity") == "over"]
     alert_rows = [row for row in out_alerts if row.get("severity") == "alert"]
@@ -653,14 +659,13 @@ def handle_alerts(args, conn: sqlite3.Connection) -> dict[str, Any]:
             "partial_month_label": partial_month_label,
             "pace_ready": result["pace_ready"],
             "month_note": note,
-            # The day counts and the early-month flag describe a pace: the chat tool (``surface`` "mcp")
-            # carries them only with one. The CLI and the Budget page show them as is.
+            # The day counts describe a pace: the chat tool (``surface`` "mcp") carries them only with one.
+            # The CLI and the Budget page show them as is.
             **(
                 {
                     "days_elapsed": result["days_elapsed"],
                     "days_remaining": result["days_remaining"],
                     "days_in_month": result["days_in_month"],
-                    "low_confidence": result["low_confidence"],
                 }
                 if result["pace_ready"] or _cli_surface(args)
                 else {}

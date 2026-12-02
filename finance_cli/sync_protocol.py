@@ -72,6 +72,7 @@ REPLICATED_TABLES: frozenset[str] = frozenset(
         "tax_document_lines",
         # Tax document SHA-256 references need a portable byte index.
         "agent_artifacts",
+        "transaction_evidence",
         "tax_reviews",
         "tax_review_items",
         "tax_review_dispositions",

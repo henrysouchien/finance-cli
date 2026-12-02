@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from finance_cli.db import connect, initialize_database
+from finance_cli.advisory.tax_tables import SUPPORTED_TAX_YEARS
+from finance_cli.db import SCHEDULE_C_SEED_ROWS, connect, initialize_database
 from finance_cli.user_provisioning import (
     provision_user,
     user_db_path,
@@ -77,7 +78,7 @@ def test_provision_user_is_idempotent(tmp_path: Path) -> None:
     assert rules_path.read_text(encoding="utf-8") == "keyword_rules:\n  - keywords: [coffee]\n"
 
 
-def test_provision_user_can_seed_canonical_categories(tmp_path: Path) -> None:
+def test_provision_user_seeds_canonical_categories_and_schedule_c_lines(tmp_path: Path) -> None:
     data_root = tmp_path / "users"
     template_rules = tmp_path / "rules-template.yaml"
     template_rules.write_text("keyword_rules: []\n", encoding="utf-8")
@@ -93,8 +94,13 @@ def test_provision_user_can_seed_canonical_categories(tmp_path: Path) -> None:
         count = conn.execute(
             "SELECT COUNT(*) AS n FROM categories WHERE is_system = 1"
         ).fetchone()["n"]
+        lines = {
+            row["tax_year"]: row["n"]
+            for row in conn.execute("SELECT tax_year, COUNT(*) AS n FROM schedule_c_map GROUP BY tax_year")
+        }
 
     assert count == len(CANONICAL_CATEGORIES)
+    assert lines == {year: len(SCHEDULE_C_SEED_ROWS) for year in SUPPORTED_TAX_YEARS}
 
 
 def test_provision_user_reconciles_missing_canonical_categories(tmp_path: Path) -> None:
@@ -111,6 +117,7 @@ def test_provision_user_reconciles_missing_canonical_categories(tmp_path: Path) 
     db_path = user_db_path(data_root, "alice")
 
     with connect(db_path) as conn:
+        conn.execute("DELETE FROM schedule_c_map WHERE category_id IN (SELECT id FROM categories WHERE name = 'Dining')")
         conn.execute("DELETE FROM categories WHERE name = 'Dining'")
         conn.commit()
 

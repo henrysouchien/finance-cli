@@ -510,6 +510,27 @@ class TestHealthChecks:
         assert isinstance(health["uncategorized_count"], int)
         assert isinstance(health["null_use_type_count"], int)
 
+    def test_null_use_type_count_skips_payments_and_linked_transfer_legs(self, db_env, capsys):
+        plain = _seed_transactions(db_env, count=2)
+        payment, out_leg, in_leg = _seed_transactions(db_env, count=3)
+        with connect(db_env) as conn:
+            conn.execute("UPDATE transactions SET is_payment = 1 WHERE id = ?", (payment,))
+            conn.execute("UPDATE transactions SET amount_cents = 2500 WHERE id = ?", (in_leg,))
+            conn.execute("UPDATE transactions SET amount_cents = -2500 WHERE id = ?", (out_leg,))
+            conn.execute(
+                "INSERT INTO transfer_links (id, kind, status, leg_a_txn_id, leg_b_txn_id, amount_cents) "
+                "VALUES ('tl_monthly', 'own_account', 'matched', ?, ?, 2500)",
+                (out_leg, in_leg),
+            )
+            conn.commit()
+        with patch("finance_cli.commands.monthly_cmd.backup_database"), \
+             patch("finance_cli.commands.dedup_cmd.find_cross_format_duplicates") as mock_dedup:
+            mock_dedup.return_value = MagicMock(matches=[], as_dict=lambda: {"matches": []})
+            code, payload = _run_cli(["monthly", "run", "--format", "json"], capsys)
+
+        # Ledger health asks a use type of the plain rows only; a card payment and a linked transfer are neither.
+        assert payload["data"]["health"]["null_use_type_count"] == len(plain)
+
     def test_budget_health_counts_and_cli_line(self, db_env, capsys):
         _seed_transactions(db_env, count=3)
         with patch("finance_cli.commands.monthly_cmd.backup_database"), \
@@ -526,7 +547,6 @@ class TestHealthChecks:
                      "over_count": 1,
                      "alert_count": 2,
                      "warn_count": 3,
-                     "low_confidence": False,
                  },
              ):
             mock_dedup.return_value = MagicMock(matches=[], as_dict=lambda: {"matches": []})

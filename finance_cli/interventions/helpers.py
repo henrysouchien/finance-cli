@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 import sqlite3
 import statistics
@@ -12,6 +12,9 @@ from ..commands.common import month_complete, transaction_date_span
 
 
 _VALID_VIEWS = frozenset({"personal", "business", "all"})
+
+# How long a dismissed recommendation stays away (the Dashboard's "Dismiss ... for 30 days").
+DISMISSAL_WINDOW = timedelta(days=30)
 
 
 def _parse_iso_date(value: Optional[str]) -> Optional[date]:
@@ -126,11 +129,16 @@ def expense_filter_clause(
     category_alias: str = "c",
     use_type: str | None = None,
 ) -> str:
+    """WHERE clause for spending rows; the category join may be a LEFT JOIN.
+
+    An uncategorized outflow (no category row) is spending like any other, as it is in the
+    month's spending total; a sum of spending LEFT JOINs categories so it counts.
+    """
     clauses = [
         f"{txn_alias}.amount_cents < 0",
         f"{txn_alias}.is_payment = 0",
         f"{txn_alias}.is_active = 1",
-        f"{category_alias}.is_income = 0",
+        f"COALESCE({category_alias}.is_income, 0) = 0",
     ]
     if use_type == "Business":
         clauses.append(f"{txn_alias}.use_type = 'Business'")
@@ -210,7 +218,7 @@ def trailing_avg_expenses_cents(
         f"""
         SELECT COALESCE(SUM(ABS(t.amount_cents)), 0) AS total_cents
           FROM transactions t
-          JOIN categories c ON c.id = t.category_id
+          LEFT JOIN categories c ON c.id = t.category_id
          WHERE {expense_filter_clause(use_type=use_type)}
            AND substr(t.date, 1, 7) IN ({placeholders})
         """,
@@ -258,6 +266,29 @@ def income_by_stream(
         }
         for row in rows
     ]
+
+
+def trailing_monthly_saving_cents(conn: sqlite3.Connection, months: int, *, as_of: date) -> int | None:
+    """Average monthly income minus average monthly spending over the complete months of the window.
+
+    The pace money builds at: what a goal grows by per month. None when no month of the window is
+    complete (both averages are unknown, not zero).
+    """
+    expense_cents = trailing_avg_expenses_cents(conn, months, as_of=as_of)
+    if expense_cents is None:
+        return None
+    complete_months = complete_month_keys(conn, trailing_month_keys(as_of, months), as_of=as_of)
+    income_cents = sum(
+        int(row["total_cents"])
+        for row in income_by_stream(conn, months=months, as_of=as_of)
+        if row["month"] in complete_months
+    )
+    return int(
+        (Decimal(income_cents) / Decimal(len(complete_months)) - Decimal(expense_cents)).quantize(
+            Decimal("1"),
+            rounding=ROUND_HALF_UP,
+        )
+    )
 
 
 # Income-history sufficiency, shared by the income-shock and DTI patterns: a
@@ -329,3 +360,38 @@ def income_baseline(conn: sqlite3.Connection, months: Sequence[str]) -> IncomeBa
         median_income_cents=int(statistics.median(nonzero)),
         median_tx_count=float(statistics.median(tx_counts)),
     )
+
+
+def card_paydown_advice_open(conn: sqlite3.Connection, *, account_id: str, now: datetime) -> bool:
+    """Whether "pay down this card" may be offered for ``account_id``.
+
+    Closed while the card carries an active paydown flag, and for ``DISMISSAL_WINDOW`` after the
+    user dismisses that advice. More than one pattern gives it (D-5, W-3's debt option), each as a
+    ``flag_card_for_paydown`` action on the card; a dismissal of any of them answers all of them.
+    """
+    flagged = conn.execute(
+        """
+        SELECT 1
+          FROM card_paydown_flags
+         WHERE account_id = ?
+           AND status = 'active'
+         LIMIT 1
+        """,
+        (account_id,),
+    ).fetchone()
+    if flagged is not None:
+        return False
+    dismissed = conn.execute(
+        """
+        SELECT 1
+          FROM intervention_log
+         WHERE user_action = 'dismissed'
+           AND acted_at > ?
+           AND surface <> 'cli'
+           AND json_extract(payload, '$.action.tool') = 'flag_card_for_paydown'
+           AND json_extract(payload, '$.action.params.account_id') = ?
+         LIMIT 1
+        """,
+        ((now - DISMISSAL_WINDOW).strftime("%Y-%m-%d %H:%M:%S"), account_id),
+    ).fetchone()
+    return dismissed is None

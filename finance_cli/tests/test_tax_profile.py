@@ -171,7 +171,10 @@ def test_health_premium_without_tie_or_attestation_is_rejected_with_next_command
             exc = excinfo.value
             assert exc.error_code == "unverified_health_premium"
             assert "finance_cli tax intake answer --year 2025" in exc.next_command
-            assert "--commit --reason" in exc.next_command
+            # The refusal shows the value's shape; the next step previews an answer with the user's values in it.
+            assert '{"annual_cents": <PREMIUMS_PAID_CENTS>, "tie": {"txn_ids": ["<PREMIUM_TXN_ID>"' in str(exc)
+            assert '"tie": {"attested": true}' in str(exc)
+            assert '"annual_cents":<PREMIUMS_PAID_CENTS>' in exc.next_command
             assert exc.next_steps == [exc.next_command]
         assert tax_profile.get_fact(conn, 2025, "health.premiums_paid") is None
 

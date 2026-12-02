@@ -1261,7 +1261,7 @@ def _approval_card(
     """What the approval card of an import shows: where the rows go, the rows a commit writes (the first
     ``_CARD_ROW_LIMIT`` by name with what the user's rules do to each, the rest counted), the new rows' money in and out
     and dates (``money``, when the import counted them), the totals check, rows held out because the statement does not
-    print them, how many saved rows need a category, and what the user's active rules will do to the rows
+    print, how many saved rows need a category, and what the user's active rules will do to the rows
     (``your_rules``). None when approving would save nothing: no new row, or the totals hold the import (``on_import``
     other than ``imports``); the preview is then the answer, with no card.
     """
@@ -1416,8 +1416,8 @@ def _csv_preview_changed(approved: str, now: str) -> str:
     )
 
 
-def _statement_commit_command(args, file_path: Path, backend: str, plan_hash: str) -> str:
-    """The command that saves the previewed statement: the same reading, bound by its plan hash."""
+def _statement_file_tokens(args, file_path: Path, backend: str) -> list[str]:
+    """The ``ingest statement`` preview of one file with this run's reading options, as argv tokens."""
     tokens = ["finance_cli", "ingest", "statement", "--file", str(file_path), "--backend", backend]
     for flag, attr in (
         ("--provider", "provider"), ("--model", "model"), ("--institution", "institution"),
@@ -1432,8 +1432,21 @@ def _statement_commit_command(args, file_path: Path, backend: str, plan_hash: st
     for flag, attr in (("--allow-partial", "allow_partial"), ("--require-reconciled", "require_reconciled")):
         if getattr(args, attr, False):
             tokens.append(flag)
+    return tokens
+
+
+def _statement_commit_command(args, file_path: Path, backend: str, plan_hash: str) -> str:
+    """The command that saves the previewed statement: the same reading, bound by its plan hash."""
+    tokens = _statement_file_tokens(args, file_path, backend)
     tokens.extend(("--commit", "--expect-plan", plan_hash, "--reason", f"Import {file_path.name}"))
     return shlex.join(tokens)
+
+
+def _statement_answer_commands(args, file_path: Path, backend: str, error_code: str | None, context: Any) -> list[str]:
+    """The preview of one file a folder run could not read without the user's answer, once per possible answer."""
+    option, choices = _answer_choices(error_code, context)
+    tokens = _statement_file_tokens(args, file_path, backend)
+    return [shlex.join([*tokens, option, str(choice)]) for choice in choices]
 
 
 def _already_imported_statement(
@@ -2343,6 +2356,11 @@ def handle_ingest_statement(
                     )
                 failures += 1
                 file_report: dict[str, Any] = {"file": str(file_path), "error": str(exc)}
+                if isinstance(exc, FinanceCLIError):
+                    file_report.update(error_code=exc.error_code, next_steps=exc.next_steps, context=exc.context)
+                    file_report["next_commands"] = _statement_answer_commands(
+                        args, file_path, backend, exc.error_code, exc.context
+                    )
                 if not args.commit:
                     err_cost_rows = max(0, get_preview_cost_rows() - file_cost_before)
                     if err_cost_rows > 0:
@@ -2365,15 +2383,35 @@ def handle_ingest_statement(
         if backup_path:
             data["backup_path"] = backup_path
 
-        return {
+        written = count_key("inserted", saved=bool(args.commit))
+        cli_lines = [
+            f"{written}={inserted} skipped_duplicates={skipped_duplicates} "
+            f"errors={failures} files={len(files)} config_source={extractor_config.get('config_source')} "
+            f"tokens=in:{total_input_tokens}/out:{total_output_tokens} elapsed={total_elapsed_ms}ms"
+        ]
+        for file_report in reports:
+            file_name = Path(str(file_report.get("file", ""))).name
+            if file_report.get("error"):
+                cli_lines.append(f"  {file_name}: ERROR: {file_report['error']}")
+                cli_lines.extend(f"    NEXT: {step}" for step in file_report.get("next_steps") or [])
+                cli_lines.extend(f"    RUN:  {command}" for command in file_report.get("next_commands") or [])
+                continue
+            cli_lines.append(
+                f"  {file_name}: {written}={_new_rows(file_report)} "
+                f"skipped_duplicates={int(file_report.get('skipped_duplicates', 0))}"
+                + (f"; {file_report['message']}" if file_report.get("message") else "")
+            )
+        result: dict[str, Any] = {
             "data": data,
             "summary": {"total_transactions": inserted, "total_amount": 0},
-            "cli_report": (
-                f"{count_key('inserted', saved=bool(args.commit))}={inserted} skipped_duplicates={skipped_duplicates} "
-                f"errors={failures} files={len(files)} config_source={extractor_config.get('config_source')} "
-                f"tokens=in:{total_input_tokens}/out:{total_output_tokens} elapsed={total_elapsed_ms}ms"
-            ),
+            "cli_report": "\n".join(cli_lines),
         }
+        if failures:
+            # A file that failed leaves the run unfinished (the rest still previewed or saved): exit nonzero with
+            # the full report, as any partially failed batch does. The summary copy survives the MCP envelope.
+            result["status"] = "partial_error"
+            result["summary"]["status"] = "partial_error"
+        return result
 
     file_path = Path(args.file)
     result = _process_statement_file(
@@ -2427,11 +2465,12 @@ def handle_ingest_statement(
         saved = bool(result_data.get("saved")) and int(result_data.get("inserted", 0)) > 0
         if not already_imported and saved and result_data.get("routing_status") != "partial":
             destination = processed_path(file_path.parent, file_path)
-            destination.parent.mkdir(exist_ok=True)
             try:
-                if destination.exists():
-                    raise FileExistsError(f"destination already exists: {destination}")
-                file_path.rename(destination)
+                if destination != file_path:
+                    destination.parent.mkdir(exist_ok=True)
+                    if destination.exists():
+                        raise FileExistsError(f"destination already exists: {destination}")
+                    file_path.rename(destination)
             except OSError as exc:
                 capture_error(
                     exc,
@@ -2537,18 +2576,27 @@ def _same_file_again(file_path: Path, earlier: dict[str, Any], *, commit: bool) 
     }
 
 
-# A file the batch could not import because it needs the user's answer: the option that carries it.
-_BATCH_ANSWER_OPTIONS = {"account_type_unknown": "--account-type", "institution_unknown": "--institution"}
+# A file a folder run could not import because it needs the user's answer: the option that carries it.
+_ANSWER_OPTIONS = {"account_type_unknown": "--account-type", "institution_unknown": "--institution"}
+
+
+def _answer_choices(error_code: str | None, context: Any) -> tuple[str, list[Any]]:
+    """The option that answers the question a file raised and each possible answer; no answers for other errors.
+
+    One answer per listed choice; a free-text answer is its placeholder.
+    """
+    option = _ANSWER_OPTIONS.get(str(error_code or ""))
+    if option is None:
+        return "", []
+    context = context or {}
+    choices = list(context.get("choices") or []) or [answer for answer in [context.get("answer_placeholder")] if answer]
+    return option, choices
 
 
 def _batch_rerun_commands(args, error_code: str | None, context: dict[str, Any] | None) -> list[str]:
     """The same ``ingest batch`` run, once per possible answer to the question a file raised."""
-    option = _BATCH_ANSWER_OPTIONS.get(str(error_code or ""))
-    # One command per listed choice; a free-text answer gets one command with its placeholder.
-    choices = list((context or {}).get("choices") or []) or [
-        answer for answer in [(context or {}).get("answer_placeholder")] if answer
-    ]
-    if option is None or not choices:
+    option, choices = _answer_choices(error_code, context)
+    if not choices:
         return []
     command = ["finance_cli", "ingest", "batch", "--dir", str(args.dir)]
     for flag, attribute in (
@@ -2788,6 +2836,8 @@ def handle_ingest_batch(
     if args.commit and processed_files:
         for fp in processed_files:
             destination = processed_path(folder, fp)
+            if destination == fp:
+                continue
             try:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 if destination.exists():
@@ -3044,12 +3094,12 @@ def handle_ingest_csv(
         raise
 
 
-def _with_not_included(line: str, findings: list[dict[str, str]]) -> str:
-    return "\n".join(part for part in (line, not_included_report(findings)) if part)
+def _with_not_included(line: str, findings: list[dict[str, str]], next_command: str | None = None) -> str:
+    return "\n".join(part for part in (line, not_included_report(findings, next_command)) if part)
 
 
 def handle_ingest_manifest_scan(args, conn: sqlite3.Connection, rules_path: Path | None = None) -> dict[str, Any]:
-    from ..ingest_manifest import scan_manifest
+    from ..ingest_manifest import scan_command, scan_manifest
 
     manifest = scan_manifest(
         args.dir, year=args.year, conn=conn, method=getattr(args, "method", "manual_upload")
@@ -3058,23 +3108,78 @@ def handle_ingest_manifest_scan(args, conn: sqlite3.Connection, rules_path: Path
     return {
         "data": manifest,
         "summary": {"entries": entries, "not_included": len(manifest["not_included"])},
-        "cli_report": _with_not_included(f"Scanned acquisition manifest: entries={entries}", manifest["not_included"]),
+        "cli_report": _with_not_included(
+            f"Scanned acquisition manifest: entries={entries}", manifest["not_included"],
+            scan_command(args.dir, args.year),
+        ),
     }
 
 
 def handle_ingest_manifest_verify(args, conn: sqlite3.Connection, rules_path: Path | None = None) -> dict[str, Any]:
-    from ..ingest_manifest import verify_manifest
+    from ..ingest_manifest import scan_command, verification_error, verify_manifest
 
     report = verify_manifest(args.dir, year=getattr(args, "year", None), conn=conn)
     if not report.get("ok"):
-        raise ValidationError(
-            "Acquisition manifest verification failed", error_code="invalid_manifest", context=report
-        )
+        raise verification_error(args.dir, report)
+    lines = ["Acquisition manifest verified"]
+    lines.extend(f"Warning: {warning}" for warning in report["warnings"])
+    lines.extend(
+        f"- missing {key}: {', '.join(periods)}" for key, periods in sorted(report["missing_periods"].items())
+    )
+    for key, unknown in sorted(report["coverage_unknown"].items()):
+        lines.append(f"- months not known yet for {key}: {unknown['reason']}")
+        lines.extend(f"  Next: {command}" for command in unknown["next"])
     return {
         "data": report,
         "summary": {"ok": True, "not_included": len(report["not_included"])},
-        "cli_report": _with_not_included("Acquisition manifest verified", report["not_included"]),
+        "cli_report": _with_not_included(
+            "\n".join(lines), report["not_included"], scan_command(args.dir, report.get("year"))
+        ),
     }
+
+
+def _sync_evidence_report(result: dict[str, Any], args) -> str:
+    """CLI form of ``ingest manifest sync-evidence``: what is recorded, every entry no source takes, and the next step."""
+    from ..ingest_manifest import scan_command
+
+    results = result["results"]
+    new = sum(1 for row in results if row.get("evidence_id"))
+    if result.get("dry_run"):
+        head = f"Manifest evidence for TY{args.year} (preview; nothing saved): {new} new, {len(results) - new} already recorded"
+    elif result.get("batch_id"):
+        head = f"Recorded manifest evidence for TY{args.year} in batch {result['batch_id']}: {new} new, {len(results) - new} already recorded"
+    else:
+        head = f"Nothing new to record for TY{args.year}: {len(results)} already recorded"
+    lines = [head]
+    for row in results:
+        status = "new" if row.get("evidence_id") else ("already reconciled; kept" if row["state"] == "reconciled" else "already recorded")
+        lines.append(f"- {row.get('file') or 'manifest verdict'} -> {row['institution']} {row['period']}: {row['state']} ({status})")
+    unmatched = result["unmatched"]
+    if unmatched:
+        lines.append(f"NOT MATCHED: {len(unmatched)} manifest entr{'y has' if len(unmatched) == 1 else 'ies have'} no tax source/account; nothing is recorded for {'it' if len(unmatched) == 1 else 'them'}")
+        for finding in unmatched:
+            account = finding["account_last4"] or "none"
+            lines.append(
+                f"- {finding['file'] or finding['verdict']} ({finding['institution_key']} {account}, {finding['period']}): {finding['reason']}"
+            )
+            lines.extend(f"  Run: {command}" for command in finding["next"])
+        lines.append(f"  Then preview again: finance_cli ingest manifest sync-evidence --dir {shlex.quote(str(args.dir))} --year {args.year}")
+    outside = result["outside_year"]
+    if outside:
+        lines.append(
+            f"OUTSIDE TY{args.year}: {len(outside)} manifest entr{'y is' if len(outside) == 1 else 'ies are'} for another "
+            f"tax year; nothing is recorded for {'it' if len(outside) == 1 else 'them'} in TY{args.year}"
+        )
+        lines.extend(
+            f"- {item['file'] or item['verdict']} ({item['institution_key']}, {item['period']})" for item in outside
+        )
+    lines.extend(f"Warning: {warning}" for warning in result["warnings"])
+    report = _with_not_included("\n".join(lines), result["not_included"], scan_command(args.dir, args.year))
+    if result.get("dry_run") and result.get("would_change"):
+        report += f"\nNothing is saved yet. To record it run: {result['next']}"
+    elif not result.get("dry_run") and result.get("next"):
+        report += f"\nNext: {result['next']}"
+    return report
 
 
 def handle_ingest_manifest_sync_evidence(args, conn: sqlite3.Connection, rules_path: Path | None = None) -> dict[str, Any]:
@@ -3090,12 +3195,12 @@ def handle_ingest_manifest_sync_evidence(args, conn: sqlite3.Connection, rules_p
     )
     return {
         "data": result,
-        "summary": {"would_change": result.get("would_change", 0), "not_included": len(result["not_included"])},
-        "cli_report": _with_not_included(
-            f"ingest.manifest.sync-evidence dry_run={result.get('dry_run')} "
-            f"plan_hash={result.get('plan_hash')} batch_id={result.get('batch_id')}",
-            result["not_included"],
-        ),
+        "summary": {
+            "would_change": result.get("would_change", 0),
+            "unmatched": len(result["unmatched"]),
+            "not_included": len(result["not_included"]),
+        },
+        "cli_report": _sync_evidence_report(result, args),
     }
 
 
@@ -3476,11 +3581,24 @@ def run_ingest_tieout(args, conn: sqlite3.Connection) -> dict[str, Any]:
             envelope = preview_plan(plan, next_command=next_command, extra=extra)
             envelope["dry_run"] = not commit
         data.update(envelope)
-    report["cli_report"] = (
+    lines = [
         f"ingest.tieout matched={data['summary']['matched']} mismatch={data['summary']['mismatch']} "
         f"no_totals={data['summary']['no_totals']} chain_breaks={len(data['chain']['breaks'])} "
         f"missing_periods={','.join(data['chain']['missing_periods']) or '-'}"
+    ]
+
+    def money(cents):
+        return "-" if cents is None else f"{'-' if cents < 0 else ''}${abs(cents) / 100:,.2f}"
+
+    # Every statement whose imported rows do not roll its opening balance to its closing balance, with the figures.
+    lines.extend(
+        f"- {statement['period'] or 'no period'} {statement['file'] or statement['batch_id']} "
+        f"(account {statement['account_id'] or 'unresolved'}): {statement['status']}; opening "
+        f"{money(statement['opening_cents'])}, rows {money(statement['net_cents'])}, closing "
+        f"{money(statement['closing_cents'])} ({statement['kind']} roll)"
+        for statement in data["statements"] if statement["status"] != "matched"
     )
+    report["cli_report"] = "\n".join(lines)
     return report
 
 

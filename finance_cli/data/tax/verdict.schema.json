@@ -31,7 +31,13 @@
     "checks": {"type": "array", "items": {"$ref": "#/$defs/check"}},
     "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
     "not_performed": {"type": "array", "items": {"$ref": "#/$defs/not_performed"}},
-    "generated_at": {"type": "string", "format": "date-time", "minLength": 1}
+    "generated_at": {"type": "string", "format": "date-time", "minLength": 1},
+    "resolves": {
+      "description": "Prior review items (ids from the work order's open_prior_items) that this verdict confirms are fixed in the return it reviewed. Only an item named here can later be marked fixed with `tax review disposition --action fix`. Omit an item to leave it open.",
+      "type": "array",
+      "items": {"$ref": "#/$defs/resolution"},
+      "uniqueItems": true
+    }
   },
   "additionalProperties": false,
   "allOf": [
@@ -151,6 +157,16 @@
         "amount_cents": {"type": "integer"}
       },
       "additionalProperties": true
+    },
+    "resolution": {
+      "type": "object",
+      "required": ["item_id", "notes"],
+      "properties": {
+        "item_id": {"type": "string", "pattern": "^tri_[0-9a-f]+$"},
+        "notes": {"type": "string", "minLength": 1},
+        "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}}
+      },
+      "additionalProperties": false
     },
     "not_performed": {
       "type": "object",

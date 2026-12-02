@@ -242,7 +242,7 @@ def test_k1_is_registered_and_runs_through_action_queue(db_path: Path) -> None:
     assert any(item.pattern_id == "K-1" for item in result.interventions)
     assert any(
         item.pattern_id == "K-1"
-        for item in result.get_for_surface("action_queue")
+        for item in result.get_for_surface("agent_prompt")
     )
 
 
@@ -344,7 +344,7 @@ def test_k2_is_registered_and_runs_through_action_queue(db_path: Path) -> None:
     assert k2.tier4_ladder is None
     assert any(
         item.pattern_id == "K-2"
-        for item in result.get_for_surface("action_queue")
+        for item in result.get_for_surface("agent_prompt")
     )
 
 
@@ -543,7 +543,7 @@ def test_k3_is_registered_and_runs_through_action_queue(db_path: Path) -> None:
     assert any(item.pattern_id == "K-3" for item in result.interventions)
     assert any(
         item.pattern_id == "K-3"
-        for item in result.get_for_surface("action_queue")
+        for item in result.get_for_surface("agent_prompt")
     )
 
 
@@ -601,7 +601,7 @@ def test_k3_skips_merchants_with_existing_vendor_memory(db_path: Path) -> None:
     assert intervention is None
 
 
-def test_k3_skips_merchants_recently_suggested_by_k2_in_chat(db_path: Path) -> None:
+def test_k3_skips_merchants_recently_suggested_by_k2_in_a_push(db_path: Path) -> None:
     with connect(db_path) as conn:
         for index in range(5):
             _seed_user_recat(
@@ -613,7 +613,7 @@ def test_k3_skips_merchants_recently_suggested_by_k2_in_chat(db_path: Path) -> N
             """
             INSERT INTO intervention_log (
                 pattern_id, fired_at, surface, user_action, headline, payload
-            ) VALUES ('K-2', '2026-06-19 12:00:00', 'agent_prompt', 'pending', ?, ?)
+            ) VALUES ('K-2', '2026-06-19 12:00:00', 'telegram', 'pending', ?, ?)
             """,
             (
                 "K-2",
@@ -630,12 +630,16 @@ def test_k3_skips_merchants_recently_suggested_by_k2_in_chat(db_path: Path) -> N
         )
         conn.commit()
 
+        push = evaluate_k3_bulk_memory_offer(
+            conn, build_context(conn, now=NOW, fire_surfaces=fire_cooldown_surfaces("email"))
+        )
         chat = evaluate_k3_bulk_memory_offer(
             conn, build_context(conn, now=NOW, fire_surfaces=fire_cooldown_surfaces("agent_prompt"))
         )
         dashboard = _evaluate_k3(conn)
 
-    assert chat is None
+    assert push is None
+    assert chat is not None
     assert dashboard is not None
 
 
@@ -741,7 +745,7 @@ def test_k4_is_registered_and_runs_through_action_queue(db_path: Path) -> None:
     assert any(item.pattern_id == "K-4" for item in result.interventions)
     assert any(
         item.pattern_id == "K-4"
-        for item in result.get_for_surface("action_queue")
+        for item in result.get_for_surface("agent_prompt")
     )
 
 
@@ -936,7 +940,7 @@ def test_k5_is_registered_and_runs_through_action_queue(db_path: Path) -> None:
     assert any(item.pattern_id == "K-5" for item in result.interventions)
     assert any(
         item.pattern_id == "K-5"
-        for item in result.get_for_surface("action_queue")
+        for item in result.get_for_surface("agent_prompt")
     )
 
 

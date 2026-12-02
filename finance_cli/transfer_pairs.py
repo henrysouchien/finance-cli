@@ -28,6 +28,7 @@ from typing import Any, Mapping, Sequence
 
 import yaml
 
+from .categorizer import source_label_is_payment
 from .ledger_guard import (
     STALE_PLAN,
     LedgerPlan,
@@ -36,6 +37,8 @@ from .ledger_guard import (
     commit_plan,
     preview_plan,
 )
+from .use_type_plan import use_type_applies_sql
+from .user_rules import load_rules
 
 SETTINGS_KEY_PATTERNS = "transfers.patterns"
 SETTINGS_KEY_CONFIG = "transfers.config"
@@ -83,6 +86,123 @@ def _load_packaged() -> dict[str, Any]:
 
 def _norm(text: str) -> str:
     return " ".join(str(text or "").lower().split())
+
+
+# ---------------------------------------------------------------------------
+# Revenue platforms: where the user's sales arrive
+# ---------------------------------------------------------------------------
+
+# Trailing words of a payer's legal name that a bank descriptor often leaves out ("Tallyho Payments, Inc.").
+_LEGAL_SUFFIXES = frozenset(
+    {"llc", "inc", "incorporated", "corp", "corporation", "co", "company", "ltd", "lp", "llp", "pllc", "plc"}
+)
+_WORD_RE = re.compile(r"[a-z0-9]+")
+# The shortest truncation of a payer's word a descriptor is read as ("SYS" for Systems); shorter ones name too much.
+_MIN_TRUNCATION = 3
+
+
+def _payer_words(name: Any) -> list[str]:
+    words = _WORD_RE.findall(str(name or "").casefold())
+    while len(words) > 1 and words[-1] in _LEGAL_SUFFIXES:
+        words.pop()
+    return words
+
+
+def _payer_key(name: Any) -> str:
+    return "".join(_payer_words(name))
+
+
+def _word_names(descriptor_word: str, payer_word: str) -> bool:
+    """A descriptor word reads as a payer word: the same word, or one a truncation of the other, at least
+    ``_MIN_TRUNCATION`` characters long ("SYS" for Systems, "HEALTHCARE" for Health)."""
+    if descriptor_word == payer_word:
+        return True
+    shorter, longer = sorted((descriptor_word, payer_word), key=len)
+    return len(shorter) >= _MIN_TRUNCATION and longer.startswith(shorter)
+
+
+def description_names_payer(description: Any, name: Any) -> bool:
+    """Whether a transaction's description (or an account's institution name) names a payer. The payer's name is its
+    lowercase alphanumeric words, trailing legal-suffix words dropped while more than one word is left. It is named when
+    those words, joined, are contained in the description's alphanumerics ("Tallyho Payments, Inc." in "TALLYHO
+    PAYMENTS PAYOUT"), or when consecutive description words read as all of them in order: the first in full, each
+    other the word itself or a truncation of at least three characters ("Tamarack Health Systems" in "TAMARACK HEALTH
+    SYS AP PAYMENT"). The one rule for tying a row to a 1099 issuer (`tax_doc_reconcile`) or a declared revenue
+    platform (`revenue_platforms`)."""
+    payer = _payer_words(name)
+    if not payer:
+        return False
+    words = _WORD_RE.findall(str(description or "").casefold())
+    if "".join(payer) in "".join(words):
+        return True
+    if len(payer) < 2:
+        return False
+    return any(
+        words[start].startswith(payer[0])
+        and all(_word_names(word, payer_word) for word, payer_word in zip(words[start + 1:], payer[1:]))
+        for start in range(len(words) - len(payer) + 1)
+    )
+
+
+def revenue_platforms(conn: sqlite3.Connection, year: int) -> list[dict[str, Any]]:
+    """The platforms the user declared in intake pay them business revenue in ``year`` (``business.revenue_platforms``),
+    each ``{name, key, activity_ingested}``. ``activity_ingested``: the platform's own activity is in the ledger (a
+    payment_processor, platform or wallet tax source with an acquired activity export, a reconciled statement month, or
+    linked account rows in the year); its bank deposits then pair with that activity as ``processor_payout`` transfers.
+    Without it the platform is where sales arrive: its deposits are income, never one side of a transfer whose
+    counterpart must be ingested."""
+    declared: dict[str, str] = {}
+    for row in conn.execute(
+        """SELECT value_json FROM tax_profile WHERE tax_year = ? AND fact_key = 'business.revenue_platforms'
+            AND supersedes_id IS NULL AND status NOT IN ('unknown', 'declined')""",
+        (year,),
+    ):
+        for value in json.loads(row["value_json"]) or []:
+            name = (value.get("name") or value.get("platform")) if isinstance(value, dict) else value
+            if (key := _payer_key(name)) and key not in declared:
+                declared[key] = " ".join(str(name).split())
+    bounds = (f"{int(year):04d}-01-01", f"{int(year):04d}-12-31")
+    ingested = {
+        _payer_key(row["institution_name"])
+        for row in conn.execute(
+            """SELECT s.institution_name FROM tax_sources s
+                WHERE s.tax_year = ? AND s.kind IN ('payment_processor', 'platform', 'wallet')
+                  AND s.status IN ('active', 'closed') AND (
+                    EXISTS (SELECT 1 FROM tax_source_evidence e WHERE e.source_id = s.id
+                             AND e.supersedes_id IS NULL AND (
+                                (e.evidence_kind = 'activity_export' AND e.state IN ('acquired', 'reconciled'))
+                                OR (e.evidence_kind = 'statement_month' AND e.state = 'reconciled')))
+                    OR EXISTS (SELECT 1 FROM tax_source_accounts sa JOIN transactions t ON t.account_id = sa.account_id
+                                WHERE sa.source_id = s.id AND t.is_active = 1 AND t.date >= ? AND t.date <= ?))""",
+            (year, *bounds),
+        )
+    }
+    return [
+        {"name": name, "key": key, "activity_ingested": key in ingested} for key, name in sorted(declared.items())
+    ]
+
+
+def unaccounted_revenue_platforms(conn: sqlite3.Connection, year: int) -> list[dict[str, Any]]:
+    """Declared revenue platforms (`revenue_platforms`) the ledger shows nothing of in ``year``: no activity of their
+    own and no deposit naming them counted as business income (an income category, a use type applies). Each
+    ``{name, key, deposit_ids}``: the year's active deposits naming the platform that are not counted as income."""
+    missing = [platform for platform in revenue_platforms(conn, year) if not platform["activity_ingested"]]
+    if not missing:
+        return []
+    deposits = conn.execute(
+        f"""SELECT t.id, t.description, COALESCE(c.is_income, 0) = 1 AND {use_type_applies_sql(conn)} AS income
+              FROM transactions t LEFT JOIN categories c ON c.id = t.category_id
+             WHERE t.is_active = 1 AND t.amount_cents > 0 AND t.date >= ? AND t.date <= ?
+             ORDER BY t.date, t.id""",
+        (f"{int(year):04d}-01-01", f"{int(year):04d}-12-31"),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for platform in missing:
+        named = [row for row in deposits if description_names_payer(row["description"], platform["name"])]
+        if not any(row["income"] for row in named):
+            out.append({"name": platform["name"], "key": platform["key"],
+                        "deposit_ids": [str(row["id"]) for row in named]})
+    return out
 
 
 def _validate_lag(value: Any, label: str) -> int:
@@ -424,7 +544,7 @@ def list_transfer_patterns(conn: sqlite3.Connection) -> dict[str, Any]:
 
 _TXN_COLUMNS = """
     t.id, t.account_id, t.date, t.description, t.amount_cents,
-    t.is_payment, t.category_id, t.category_source,
+    t.is_payment, t.category_id, t.category_source, t.source_category,
     a.account_type AS account_type, a.account_name AS account_name, a.source AS account_source,
     a.institution_name AS institution_name, a.card_ending AS card_ending
 """
@@ -449,7 +569,14 @@ def _load_pool(conn: sqlite3.Connection, lo: date | None, hi: date | None) -> li
         """,
         tuple(params),
     ).fetchall()
-    return [_row(r) for r in rows]
+    pool = [_row(r) for r in rows]
+    card_inflows = [t for t in pool if t["account_type"] == "credit_card" and int(t["amount_cents"]) > 0]
+    if any(t["source_category"] for t in card_inflows):
+        rules = load_rules()
+        for txn in card_inflows:
+            # The card issuer's own label for the credit: a refund comes labelled with its purchase's category.
+            txn["bank_says_payment"] = source_label_is_payment(conn, txn["source_category"], rules)
+    return pool
 
 
 def _load_txns(conn: sqlite3.Connection, ids: Sequence[str]) -> dict[str, dict[str, Any]]:
@@ -691,6 +818,9 @@ def _classify_pair(
     a: Mapping[str, Any], b: Mapping[str, Any], patterns: Mapping[str, Sequence[str]]
 ) -> tuple[str | None, str | None]:
     # In a card payment, `a` is the bank outflow (< 0) and `b` is the credit-card inflow (> 0).
+    if b.get("account_type") == "credit_card" and b.get("bank_says_payment") is False:
+        # The issuer labels this credit a purchase category (a refund, a return): it is no transfer leg.
+        return None, None
     if b.get("account_type") == "credit_card" and a.get("account_type") != "credit_card":
         return "card_payment", None
     for txn in (a, b):
@@ -710,6 +840,7 @@ def _plan_internal_pairs(
     consumed: set[str],
     window: tuple[str | None, str | None],
     created_by: str,
+    sales_platforms: Mapping[int, Sequence[str]],
 ) -> dict[str, Any]:
     lo, hi = window
 
@@ -823,9 +954,14 @@ def _plan_internal_pairs(
         )
         review.append({"row": row, "txns": []})
 
-    # Descriptor says transfer, but no counterpart leg exists in the ledger.
+    # Descriptor says transfer, but no counterpart leg exists in the ledger. A deposit from a revenue platform whose own
+    # activity is not in the ledger is a sale arriving (`revenue_platforms`), not a transfer: it is not asked about.
     for txn in live:
         if txn["id"] in paired_ids or not in_window(txn) or txn["id"] in state.rejected_leg_ids:
+            continue
+        if int(txn["amount_cents"]) > 0 and any(
+            description_names_payer(txn["description"], name) for name in sales_platforms.get(_day(txn["date"]).year, ())
+        ):
             continue
         hit = _match_descriptor(str(txn["description"]), patterns, _DESCRIPTOR_KIND_ORDER)
         if hit is None:
@@ -1027,8 +1163,13 @@ def _shift(day_iso: str | None, days: int) -> date | None:
     return _day(day_iso) + timedelta(days=days)
 
 
-def _detect_next_command(lo: str | None, hi: str | None, plan_hash: str, reason: str | None) -> str:
+def _detect_next_command(
+    year: int | None, lo: str | None, hi: str | None, plan_hash: str, reason: str | None
+) -> str:
+    """The commit of this preview, selecting the window as the caller did: ``--year`` and any date given."""
     parts = ["finance_cli txn transfers detect"]
+    if year is not None:
+        parts.append(f"--year {int(year)}")
     if lo:
         parts.append(f"--from {lo}")
     if hi:
@@ -1037,6 +1178,26 @@ def _detect_next_command(lo: str | None, hi: str | None, plan_hash: str, reason:
     parts.append("--commit")
     parts.append(f'--reason "{_reason_or_placeholder(reason)}"')
     return " ".join(parts)
+
+
+def _proposal_rows(pool: Sequence[Mapping[str, Any]], links: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Every ledger row a proposed link or review question names, by id: its brief and the account it sits in, as a
+    person reads it (name and last four)."""
+    by_id = {str(txn["id"]): txn for txn in pool}
+    ids: list[str] = []
+    for link in links:
+        ids.extend(str(leg) for leg in (link.get("leg_a_txn_id"), link.get("leg_b_txn_id")) if leg)
+        ids.extend(str(cand["txn_id"]) for cand in link["evidence"].get("candidates") or [] if cand.get("txn_id"))
+    rows: dict[str, dict[str, Any]] = {}
+    for txn_id in dict.fromkeys(ids):
+        txn = by_id.get(txn_id)
+        if txn is None:
+            continue
+        name = str(txn.get("account_name") or txn.get("institution_name") or txn.get("account_id") or "")
+        ending = str(txn.get("card_ending") or "")
+        account = f"{name} ••{ending}" if ending and ending not in name else name
+        rows[txn_id] = {**_brief(txn), "account": account, "account_type": txn.get("account_type")}
+    return rows
 
 
 def detect_transfers(
@@ -1051,12 +1212,17 @@ def detect_transfers(
     actor: str = "agent",
     surface: str = "cli",
     external_legs: Sequence[Mapping[str, Any]] | None = None,
+    year: int | None = None,
 ) -> dict[str, Any]:
-    """Pair transfer legs in ``[date_from, date_to]``; preview by default."""
+    """Pair transfer legs in ``[date_from, date_to]``; preview by default. ``year`` selects that calendar year (a date
+    given sets its own end), and the printed commit then selects it the same way."""
     effective = load_transfer_config(conn, override=cfg)
     patterns = load_transfer_patterns(conn)
     state = _LinkState(conn)
-    lo, hi = _window_bounds(date_from, date_to)
+    lo, hi = _window_bounds(
+        date_from or (f"{int(year):04d}-01-01" if year is not None else None),
+        date_to or (f"{int(year):04d}-12-31" if year is not None else None),
+    )
     lag = _max_lag(effective)
     created_by = "detector"
 
@@ -1084,6 +1250,10 @@ def detect_transfers(
         consumed=ext["consumed"],
         window=(lo, hi),
         created_by=created_by,
+        sales_platforms={
+            year: [platform["name"] for platform in revenue_platforms(conn, year) if not platform["activity_ingested"]]
+            for year in sorted({_day(txn["date"]).year for txn in pool})
+        },
     )
     rows, matched_out, review_out = _assemble_plan(
         conn,
@@ -1104,6 +1274,7 @@ def detect_transfers(
         "review": review_out,
         "unmatched": ext["unmatched"],
         "skipped": ext["skipped"],
+        "rows": _proposal_rows(pool, [*matched_out, *review_out]),
     }
     return _finish(
         conn,
@@ -1113,7 +1284,9 @@ def detect_transfers(
         expect_plan=expect_plan,
         actor=actor,
         surface=surface,
-        next_command=_detect_next_command(lo, hi, plan.hash, reason),
+        next_command=_detect_next_command(
+            year, lo if date_from or year is None else None, hi if date_to or year is None else None, plan.hash, reason
+        ),
         extra=extra,
     )
 

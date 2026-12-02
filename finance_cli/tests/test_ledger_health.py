@@ -13,9 +13,9 @@ from finance_cli.user_rules import invalidate_rules_cache
 
 
 CHECK_IDS = {
-    "null_use_type_active", "transfer_unpaired", "transfer_linked_counted",
+    "null_use_type_active", "transfer_unpaired", "revenue_platform_unaccounted", "transfer_linked_counted",
     "dedup_unresolved", "rules_armed_unconfirmed", "rulings_proposed_pending",
-    "ruling_conflicts", "seed_rows", "schedule_c_unmapped", "uncategorized_business",
+    "ruling_conflicts", "seed_rows", "schedule_c_unmapped", "schedule_c_map_disagrees", "uncategorized_business",
 }
 
 
@@ -92,22 +92,78 @@ def test_clean_health_cli_and_provider(ledger):
     assert row["blockers"][0]["id"] == "null_use_type_active"
 
 
-def test_null_use_type_groups_account_type_and_clears(ledger):
+def _source(conn, sid, role, institution="Bank", link=None):
+    conn.execute("INSERT INTO tax_sources (id, tax_year, kind, institution_name, profile_label, role) "
+                 "VALUES (?, 2025, 'bank', ?, ?, ?)", (sid, institution, sid, role))
+    if link:
+        conn.execute("INSERT INTO tax_source_accounts (id, source_id, account_id) VALUES (?, ?, ?)",
+                     (f"link-{sid}", sid, link))
+
+
+def _run_next(conn, row):
+    conn.commit()
+    args = build_parser().parse_args(shlex.split(row["next"])[1:])
+    preview = args.func(args, conn)["data"]
+    args = build_parser().parse_args(shlex.split(preview["next"])[1:])
+    args.func(args, conn)
+    return preview
+
+
+@pytest.mark.parametrize("role, use_type", [("personal", "Personal"), ("business", "Business")])
+def test_null_use_type_next_follows_the_account_source_role_and_clears(ledger, role, use_type):
     txn(ledger, use_type=None)
+    _source(ledger, "src", role)
     row = blocked(ledger, "null_use_type_active")
     assert row["sample_ids"] == ["t"]
     assert row["detail"]["by_account_type"] == {"checking": 1}
+    assert row["detail"]["by_account"] == [
+        {"account_id": "acct", "count": 1, "role": role, "is_business": False, "use_type": use_type}]
     assert row["next"] == (
-        'finance_cli txn set-use-type --from 2025-01-01 --to 2025-12-31 --current NULL '
-        '--use-type Personal --reason "classify missing use type"'
+        "finance_cli txn set-use-type --from 2025-01-01 --to 2025-12-31 --current NULL "
+        f'--use-type {use_type} --reason "classify missing use type as the account is declared"'
     )
-    ledger.commit()
-    args = build_parser().parse_args(shlex.split(row["next"])[1:])
-    preview = args.func(args, ledger)["data"]
-    assert preview["would_change"] == 1
-    args = build_parser().parse_args(shlex.split(preview["next"])[1:])
-    args.func(args, ledger)
-    clean(ledger)
+    assert _run_next(ledger, row)["would_change"] == 1
+    assert ledger.execute("SELECT use_type FROM transactions WHERE id='t'").fetchone()[0] == use_type
+    assert health(ledger)["checks"]["null_use_type_active"]["ok"]
+
+
+def test_null_use_type_next_goes_account_by_account_when_roles_differ(ledger):
+    ledger.execute("INSERT INTO accounts (id, institution_name, account_type) VALUES ('card', 'Card Co', 'credit_card')")
+    txn(ledger, "a", use_type=None)
+    txn(ledger, "b", account_id="card", use_type=None)
+    _source(ledger, "bank-src", "personal", link="acct")
+    _source(ledger, "card-src", "business", institution="Card Co")
+    row = blocked(ledger, "null_use_type_active", count=2)
+    assert row["next"].startswith("finance_cli txn set-use-type --account-id acct ")
+    assert "--use-type Personal" in row["next"]
+    _run_next(ledger, row)
+    # The rows left are all on the business account: one step for the year.
+    row = blocked(ledger, "null_use_type_active")
+    assert row["next"].startswith("finance_cli txn set-use-type --from 2025-01-01 --to 2025-12-31 ")
+    assert "--use-type Business" in row["next"]
+    _run_next(ledger, row)
+    rows = ledger.execute("SELECT id, use_type FROM transactions ORDER BY id").fetchall()
+    assert [tuple(row) for row in rows] == [("a", "Personal"), ("b", "Business")]
+
+
+@pytest.mark.parametrize("role", [None, "mixed", "unknown"])
+def test_null_use_type_without_a_declared_role_lists_the_rows_to_decide(ledger, role):
+    txn(ledger, use_type=None)
+    if role:
+        _source(ledger, "src", role)
+    row = blocked(ledger, "null_use_type_active")
+    assert row["next"] == "finance_cli txn list --use-type NULL --from 2025-01-01 --to 2025-12-31"
+    assert row["detail"]["by_account"][0]["use_type"] is None
+
+
+def test_null_use_type_next_follows_the_account_business_flag(ledger):
+    txn(ledger, use_type=None)
+    ledger.execute("UPDATE accounts SET is_business = 1 WHERE id = 'acct'")
+    row = blocked(ledger, "null_use_type_active")
+    assert "--use-type Business" in row["next"]
+    _source(ledger, "src", "personal")
+    # The flag and the source disagree: the user decides.
+    assert blocked(ledger, "null_use_type_active")["next"].startswith("finance_cli txn list --use-type NULL")
 
 
 def test_unpaired_transfer_clears_on_rejection(ledger):
@@ -213,6 +269,19 @@ def test_schedule_c_unmapped_clears_when_category_mapped(ledger):
     clean(ledger)
 
 
+def test_business_income_tax_payment_needs_no_schedule_c_line_but_business_taxes_do(ledger):
+    """An estimated income-tax debit from the business account ('Taxes') is credited as a payment, not deducted."""
+    for name in ("Taxes", "Taxes & Licenses"):
+        ledger.execute("INSERT OR IGNORE INTO categories (id, name) VALUES (?, ?)", (f"cat-{name}", name))
+    category = {name: ledger.execute("SELECT id FROM categories WHERE name = ?", (name,)).fetchone()["id"]
+                for name in ("Taxes", "Taxes & Licenses")}
+    txn(ledger, "irs", use_type="Business", category_id=category["Taxes"], description="IRS USATAXPYMT",
+        amount_cents=-15_000)
+    clean(ledger)
+    txn(ledger, "license", use_type="Business", category_id=category["Taxes & Licenses"], amount_cents=-5_000)
+    assert blocked(ledger, "schedule_c_unmapped")["sample_ids"] == ["license"]
+
+
 def test_uncategorized_business_clears_on_categorization(ledger):
     txn(ledger, use_type="Business")
     assert blocked(ledger, "uncategorized_business")["sample_ids"] == ["t"]
@@ -225,15 +294,44 @@ def test_uncategorized_business_clears_on_categorization(ledger):
 def test_processor_inventory_requires_ingestion_evidence(ledger, state):
     ledger.execute("""INSERT INTO tax_profile (id,tax_year,fact_key,value_json,status,source)
                     VALUES ('platforms',2025,'business.revenue_platforms','["Stripe"]','asserted','user')""")
-    row = blocked(ledger, "transfer_unpaired")
-    assert row["detail"]["counterpart_not_ingested"] == ["stripe"]
+    row = blocked(ledger, "revenue_platform_unaccounted")
+    assert row["detail"]["platforms"] == [{"name": "Stripe", "key": "stripe", "deposit_ids": []}]
+    # Nothing of Stripe is in the ledger: the step adds it as a source, whose activity export then accounts for it.
+    assert row["next"] == (
+        "finance_cli tax sources add --year 2025 --kind payment_processor --institution Stripe --role business"
+    )
     ledger.execute("""INSERT INTO tax_sources (id,tax_year,kind,institution_name)
                     VALUES ('stripe',2025,'payment_processor','Stripe')""")
-    blocked(ledger, "transfer_unpaired")
+    blocked(ledger, "revenue_platform_unaccounted")
     ledger.execute("""INSERT INTO tax_source_evidence
                     (id,source_id,evidence_kind,period,state)
                     VALUES ('evidence','stripe','activity_export','2025',?)""", (state,))
     clean(ledger)
+
+
+def test_revenue_platform_deposits_counted_as_income_account_for_it(ledger):
+    # TaxPass5: card sales arrive as "TALLYHO PAYMENTS PAYOUT" deposits in checking; Tallyho's own activity is not
+    # ingested. Those deposits are the sales, not transfers whose other side is missing.
+    ledger.execute("INSERT INTO categories (id, name, is_income) VALUES ('biz_income', 'Income: Business', 1)")
+    ledger.execute("""INSERT INTO tax_profile (id,tax_year,fact_key,value_json,status,source)
+                    VALUES ('platforms',2025,'business.revenue_platforms','["Tallyho Payments, Inc."]',
+                            'asserted','user')""")
+    txn(ledger, "payout", description="TALLYHO PAYMENTS PAYOUT", amount_cents=95_000, use_type="Business",
+        category_id="expense")
+    txn(ledger, "fees", description="TALLYHO PAYMENTS MONTHLY FEES", amount_cents=-6_960, use_type="Business",
+        category_id="expense")
+    row = blocked(ledger, "revenue_platform_unaccounted")
+    assert row["detail"]["platforms"] == [
+        {"name": "Tallyho Payments, Inc.", "key": "tallyhopayments", "deposit_ids": ["payout"]}
+    ]
+    assert row["next"].startswith("finance_cli txn categorize --bulk --ids payout --category 'Income: Business' ")
+    # The printed step runs as printed, the user's reason in place of the placeholder (preview, then the commit it
+    # prints), and clears the blocker.
+    reason = "<why these Tallyho Payments, Inc. deposits are business income>"
+    assert reason in row["next"]
+    _run_next(ledger, {**row, "next": row["next"].replace(reason, "card sales paid out by Tallyho (1099-K)")})
+    assert ledger.execute("SELECT category_id FROM transactions WHERE id='payout'").fetchone()[0] == "biz_income"
+    assert health(ledger)["checks"]["revenue_platform_unaccounted"]["ok"]
 
 
 def test_outside_year_inactive_payment_and_income_rows_do_not_block(ledger):
@@ -320,7 +418,7 @@ def test_superseded_processor_evidence_does_not_cover_ingestion(ledger):
     ledger.execute("""INSERT INTO tax_source_evidence
                     (id,source_id,evidence_kind,period,state,supersedes_id)
                     VALUES ('old','stripe','activity_export','2025','acquired','current')""")
-    blocked(ledger, "transfer_unpaired")
+    blocked(ledger, "revenue_platform_unaccounted")
     ledger.execute("UPDATE tax_source_evidence SET state='reconciled' WHERE id='current'")
     clean(ledger)
 
@@ -444,8 +542,8 @@ def test_processor_names_and_platform_objects_are_normalized(ledger, platforms):
     ledger.execute("""INSERT INTO tax_profile (id,tax_year,fact_key,value_json,status,source)
                     VALUES ('platforms',2025,'business.revenue_platforms',?,'asserted','user')""",
                    (json.dumps(platforms),))
-    row = blocked(ledger, "transfer_unpaired", count=2)
-    assert row["detail"]["counterpart_not_ingested"] == ["paypal", "stripe"]
+    row = blocked(ledger, "revenue_platform_unaccounted", count=2)
+    assert [platform["key"] for platform in row["detail"]["platforms"]] == ["paypal", "stripe"]
     ledger.executemany("""INSERT INTO tax_sources (id,tax_year,kind,institution_name)
                          VALUES (?,2025,'payment_processor',?)""",
                        [("stripe", " STRIPE "), ("paypal", "Pay Pal")])
@@ -453,3 +551,26 @@ def test_processor_names_and_platform_objects_are_normalized(ledger, platforms):
                          VALUES (?,?,'activity_export','2025','reconciled')""",
                        [("stripe-evidence", "stripe"), ("paypal-evidence", "paypal")])
     clean(ledger)
+
+
+def test_null_use_type_names_transfer_detect_when_unlinked_pair_is_touched(ledger):
+    ledger.execute("INSERT INTO accounts (id, institution_name, account_type) VALUES ('card', 'Card Co', 'credit_card')")
+    txn(ledger, "debit", use_type=None, amount_cents=-50000, description="PAYMENT TO CARD CO")
+    txn(ledger, "credit", account_id="card", use_type=None, amount_cents=50000, description="PAYMENT THANK YOU")
+    _source(ledger, "src", "personal")
+    ledger.commit()
+    batches = ledger.execute("SELECT COUNT(*) FROM ledger_batches").fetchone()[0]
+    row = blocked(ledger, "null_use_type_active", count=2)
+    assert {(p["leg_a_txn_id"], p["leg_b_txn_id"]) for p in row["detail"]["transfer_candidates"]} <= {
+        ("debit", "credit"), ("credit", "debit")}
+    assert row["detail"]["transfer_candidates"]
+    assert "finance_cli txn transfers detect --year 2025" in ledger_cmd.blocker_text(row, 2025)
+    assert row["next"].startswith("finance_cli txn set-use-type")
+    assert ledger.execute("SELECT COUNT(*) FROM transfer_links").fetchone()[0] == 0
+    assert ledger.execute("SELECT COUNT(*) FROM ledger_batches").fetchone()[0] == batches
+
+
+def test_null_use_type_without_transfer_pair_has_no_transfer_step(ledger):
+    txn(ledger, use_type=None)
+    row = blocked(ledger, "null_use_type_active")
+    assert "transfers_first" not in row["detail"]

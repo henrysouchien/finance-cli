@@ -33,7 +33,14 @@ _DOC_TYPES = frozenset({
     "5498", "5498-SA", "W-2", "K-1", "8949-worksheet", "1256-worksheet",
     "fx-worksheet", "composite", "other",
 })
-_EXTRACTION_METHODS = frozenset({"recipe", "agent", "manual", "attestation"})
+# Who read a form's boxes: ``agent`` (the default), ``manual`` (a person typed them) or ``recipe`` (a fetch recipe);
+# ``attestation`` marks the record ``tax doc attest-none`` writes for a form that was never issued.
+EXTRACTION_METHODS = ("agent", "manual", "recipe", "attestation")
+EXTRACTION_METHODS_TEXT = (
+    "extraction_method is one of agent (the default), manual or recipe; attestation is the value tax doc attest-none "
+    "records for a form that was never issued"
+)
+
 _LINE_FIELDS = (
     "line_no", "category", "description", "date_acquired", "date_sold",
     "proceeds_cents", "basis_cents", "adj_code", "adj_cents", "gain_loss_cents", "term", "page",
@@ -90,6 +97,13 @@ def _citation(page: Any, text: Any, pages: list[str], *, visual_hash: str | None
     result = {"page": page, "cite_text": text, "verified_by": verified_by, "passed": verified_by != "unverified"}
     if visual_hash and verified_by == "visual":
         result["visual_ok_hash"] = visual_hash.lower()
+    if verified_by == "unverified":
+        # The page's own lines that the cited text contains or starts with: what the box's text should read.
+        # A line holding a full TIN/SSN/EIN is never copied (the same rule as cite_text).
+        result["page_lines"] = [
+            line for line in (raw.strip() for raw in pages[page - 1].splitlines())
+            if len(line) >= 8 and (line in text or text.startswith(line[:12])) and not _PII.search(line)
+        ][:3]
     return result
 
 
@@ -211,10 +225,11 @@ def import_document(conn, *, file: str | Path, year: int, issuer_key: str,
         raise ValidationError(f"Unsupported tax document type: {kind!r}", error_code="invalid_doc_type")
     extraction_method = payload.get("extraction_method", "agent")
     if extraction_method is not None and (
-        not isinstance(extraction_method, str) or extraction_method not in _EXTRACTION_METHODS
+        not isinstance(extraction_method, str) or extraction_method not in EXTRACTION_METHODS
     ):
         raise ValidationError(
-            f"Unsupported extraction_method: {extraction_method!r}", error_code="invalid_extraction_method",
+            f"Unsupported extraction_method: {extraction_method!r}; {EXTRACTION_METHODS_TEXT}",
+            error_code="invalid_extraction_method",
         )
     if account_id is not None and conn.execute("SELECT 1 FROM accounts WHERE id = ?", (account_id,)).fetchone() is None:
         raise ValidationError(f"Account not found: {account_id}", error_code="account_not_found")

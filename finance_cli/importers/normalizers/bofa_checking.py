@@ -44,6 +44,7 @@ def normalize(file_path: Path) -> NormalizeResult:
         date_value = _row_value(row, "Date")
         description = _row_value(row, "Description")
         amount_raw = _row_value(row, "Amount")
+        balance_raw = _row_value(row, "Running Bal.")
 
         if not date_value or not description or not amount_raw:
             skipped_row_count += 1
@@ -57,17 +58,21 @@ def normalize(file_path: Path) -> NormalizeResult:
             warnings.append(skipped_row_warning(row_num, date=date_value, description=description, amount=amount_raw))
             continue
 
-        rows.append(
-            {
-                "Date": date_value,
-                "Description": description,
-                "Amount": normalized_amount,
-                "Card Ending": "",
-                "Account Type": "checking",
-                "Source": SOURCE_NAME,
-                "Is Payment": "false",
-            }
-        )
+        normalized_row: dict[str, str] = {
+            "Date": date_value,
+            "Description": description,
+            "Amount": normalized_amount,
+            "Card Ending": "",
+            "Account Type": "checking",
+            "Source": SOURCE_NAME,
+            "Is Payment": "false",
+        }
+        if balance_raw:
+            try:
+                normalized_row["Running Balance"] = _format_amount(_parse_amount(balance_raw))
+            except ValueError:
+                warnings.append(f"row {row_num}: invalid balance '{balance_raw}'")
+        rows.append(normalized_row)
 
     if rows and all(not row.get("Card Ending") for row in rows):
         warnings.append(

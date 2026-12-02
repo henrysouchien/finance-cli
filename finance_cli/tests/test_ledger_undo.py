@@ -328,3 +328,22 @@ def test_record_batch_tax_profile_double_undo_ignores_timestamp_drift(tmp_path: 
         assert conn.execute(
             "SELECT COUNT(*) AS c FROM tax_profile WHERE id IN (?, ?)", inserted_ids
         ).fetchone()["c"] == 0
+
+
+def test_undo_drift_names_the_later_batch_to_undo_first(tmp_path: Path) -> None:
+    db_path = _setup(tmp_path)
+    first = _commit_update(db_path)
+    with connect(db_path) as conn:
+        later = commit_plan(conn, LedgerPlan(
+            op="test.rename", selector={"id": "txn1"}, reason="rename again",
+            rows=[("transactions", "txn1", {"description": "Changed"}, {"description": "Renamed"})],
+        ), reuse_backup_minutes=0)["batch_id"]
+        with pytest.raises(LedgerDriftError) as exc:
+            undo_batch(conn, first, commit=False)
+        message = str(exc.value)
+        assert f"later batch(es) changed its rows: {later} (test.rename," in message
+        assert "reason: 'rename again'" in message
+        assert f"finance_cli ledger undo {later} --commit --reason '" in message
+        assert exc.value.drifted_rows == [{"table_name": "transactions", "row_pk": "txn1", "fields": ["description"]}]
+        undo_batch(conn, later, commit=True, reason="undo later")
+        assert undo_batch(conn, first, commit=True, reason="undo first")["batch_id"]

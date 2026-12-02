@@ -7,8 +7,9 @@ import uuid
 import pytest
 
 from finance_cli.db import connect, initialize_database
-from finance_cli.intervention_engine import run_engine
+from finance_cli.intervention_engine import log_fires, record_action, run_engine
 from finance_cli.interventions.context import build_context
+from finance_cli.interventions.registry import Intervention, InterventionAction, Move, Priority
 from finance_cli.interventions.wealth import (
     _W2_ROTH_FULL_CONTRIBUTION_PHASEOUT_FLOOR_CENTS_BY_YEAR,
     _W2_ROTH_IRA_LIMIT_CENTS_BY_YEAR,
@@ -604,7 +605,7 @@ def test_w2_runs_through_engine_and_action_queue(db_path: Path) -> None:
         result = run_engine(conn, now=ROTH_NOW)
 
     assert any(item.pattern_id == "W-2" for item in result.interventions)
-    assert any(item.pattern_id == "W-2" for item in result.get_for_surface("action_queue"))
+    assert any(item.pattern_id == "W-2" for item in result.get_for_surface("agent_prompt"))
 
 
 def test_w2_uses_known_roth_contributions_to_reduce_room(db_path: Path) -> None:
@@ -819,6 +820,63 @@ def test_w3_surplus_deployment_prefers_high_apr_card_paydown(
         "source": "agent",
         "dry_run": False,
     }
+
+
+def test_w3_does_not_repeat_card_paydown_advice_dismissed_from_d5(db_path: Path) -> None:
+    with connect(db_path) as conn:
+        checking_id = _seed_checking_account(conn, balance_current_cents=1_000_000)
+        card_id = _seed_credit_card(conn, balance_current_cents=-400_000, apr_purchase=24.99)
+        _seed_transaction(
+            conn,
+            account_id=checking_id,
+            amount_cents=500_000,
+            txn_date="2026-06-05",
+            category_name="Income: Pay",
+            is_income=1,
+        )
+        _seed_transaction(
+            conn,
+            account_id=checking_id,
+            amount_cents=-200_000,
+            txn_date="2026-06-07",
+            category_name="Groceries",
+            is_income=0,
+        )
+        # The Dashboard hero showed D-5's "pay down this card" and the user dismissed it.
+        [d5] = log_fires(
+            conn,
+            [
+                Intervention(
+                    pattern_id="D-5",
+                    move=Move.DIAGNOSE,
+                    tiers=(1, 4),
+                    priority=Priority.HIGH,
+                    headline="Throwing cash at the card saves interest.",
+                    detail_bullets=(),
+                    tier4_ladder=None,
+                    tier4_is_fallback=False,
+                    action=InterventionAction(
+                        label="Flag card for next paydown",
+                        tool="flag_card_for_paydown",
+                        params={"account_id": card_id, "suggested_payment_cents": 250_000},
+                        build_stub=False,
+                    ),
+                    dollar_impact_cents=62_475,
+                    goal_link=None,
+                    log_id=None,
+                    fired_at=W3_NOW,
+                    last_fired_at=None,
+                )
+            ],
+            surface="dashboard",
+            now=W3_NOW,
+        )
+        record_action(conn, int(d5.log_id), "dismissed", now=W3_NOW)
+
+        intervention = evaluate_w3_surplus_deployment_decision(conn, build_context(conn, now=W3_NOW))
+
+    # The card paydown was W-3's only option: the same advice does not come back from another pattern.
+    assert intervention is None
 
 
 def test_w3_subtracts_remaining_known_recurring_expenses(db_path: Path) -> None:
@@ -1083,7 +1141,7 @@ def test_w3_runs_through_engine_and_action_queue(db_path: Path) -> None:
         result = run_engine(conn, now=W3_NOW)
 
     assert any(item.pattern_id == "W-3" for item in result.interventions)
-    assert any(item.pattern_id == "W-3" for item in result.get_for_surface("action_queue"))
+    assert any(item.pattern_id == "W-3" for item in result.get_for_surface("agent_prompt"))
 
 
 def test_w4_goal_aligned_investment_cadence_sets_savings_automation(
@@ -1155,7 +1213,7 @@ def test_w4_runs_through_engine_and_action_queue(db_path: Path) -> None:
         result = run_engine(conn, now=W4_NOW)
 
     assert any(item.pattern_id == "W-4" for item in result.interventions)
-    assert any(item.pattern_id == "W-4" for item in result.get_for_surface("action_queue"))
+    assert any(item.pattern_id == "W-4" for item in result.get_for_surface("agent_prompt"))
 
 
 def test_w4_requires_long_horizon_goal(db_path: Path) -> None:

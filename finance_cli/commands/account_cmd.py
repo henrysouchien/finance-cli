@@ -9,6 +9,7 @@ from finance_cli.exceptions import NotFoundError, ValidationError
 
 from ..ledger_guard import count_key, write_counts
 from ..models import cents_to_dollars
+from ..use_type_plan import use_type_applies_sql
 from .common import fmt_dollars
 
 _ACCOUNT_TYPES = ("checking", "savings", "credit_card", "investment", "loan")
@@ -224,16 +225,22 @@ def handle_list(args, conn: sqlite3.Connection) -> dict[str, Any]:
 
     if accounts:
         lines = [f"accounts={len(accounts)} active={active_count} inactive={inactive_count}"]
-        for item in accounts[:200]:
+        shown = accounts[:200]
+        # Columns fit their longest value: two accounts at one bank differ only at the end of their names.
+        institution_width = max(len(str(item["institution"] or "")) for item in shown)
+        name_width = max(len(str(item["name"] or "")) for item in shown)
+        type_width = max(len(str(item["type"] or "")) for item in shown)
+        for item in shown:
             source_text = str(item.get("source") or "-")
             balance_value = item.get("balance_current")
             balance_text = fmt_dollars(balance_value) if balance_value is not None else "n/a"
             status_text = "active" if int(item.get("is_active") or 0) else "inactive"
             biz_text = "biz" if int(item.get("is_business") or 0) else "-"
             lines.append(
-                f"  {str(item['institution'] or '')[:20]:20}  "
-                f"{str(item['name'] or '')[:22]:22}  "
-                f"{str(item['type'] or '')[:11]:11}  "
+                f"  {item['id']}  "
+                f"{str(item['institution'] or ''):{institution_width}}  "
+                f"{str(item['name'] or ''):{name_width}}  "
+                f"{str(item['type'] or ''):{type_width}}  "
                 f"{status_text:8}  "
                 f"{source_text[:12]:12}  "
                 f"{biz_text:3}  "
@@ -404,13 +411,14 @@ def handle_set_business(args, conn: sqlite3.Connection) -> dict[str, Any]:
     if backfill and new_flag == 1:
         backfilled_transactions = int(
             conn.execute(
-                """
+                f"""
                 UPDATE transactions
                    SET use_type = 'Business',
                        updated_at = datetime('now')
                  WHERE account_id = ?
                    AND use_type IS NULL
                    AND is_active = 1
+                   AND {use_type_applies_sql(conn, alias="transactions")}
                 """,
                 (account_id,),
             ).rowcount

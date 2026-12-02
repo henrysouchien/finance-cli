@@ -14,6 +14,7 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from finance_cli import tax_payments, tax_profile, tax_review
+from finance_cli.tests._tax_review_fixtures import agency_record, synthetic_snapshots_match_the_books
 from finance_cli.db import connect, initialize_database
 from finance_cli.exceptions import ValidationError
 
@@ -72,6 +73,7 @@ def conn(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("FINANCE_CLI_DB", str(path))
     monkeypatch.setenv("FINANCE_CLI_DISABLE_DOTENV", "1")
     initialize_database(path)
+    synthetic_snapshots_match_the_books(monkeypatch)
     monkeypatch.setattr(tax_review, "_utc_now", lambda: FROZEN_NOW)
     monkeypatch.setattr(tax_review, "_readiness_blockers", lambda _conn, _year: ([], None))
     with connect(path) as db:
@@ -184,7 +186,7 @@ def _freeze_golden(conn, payload: dict[str, Any] | None = None) -> dict[str, Any
 
 def _verified_payment(conn) -> str:
     return tax_payments.handle_payments_add(
-        _ns(amount_cents=500_000, paid_on="2025-04-15", kind="extension", verification="agency_record", designated_year=YEAR, origin="user", commit=True, reason="IRS record"),
+        _ns(amount_cents=500_000, paid_on="2025-04-15", kind="extension", verification="agency_record", designated_year=YEAR, origin="user", evidence_sha256=agency_record(conn), commit=True, reason="IRS record"),
         conn,
     )["data"]["payment"]["id"]
 
@@ -531,11 +533,63 @@ def test_entry_verify_previews_without_writing_and_names_the_commit_command(conn
     data = result["data"]
     assert data["dry_run"] is True and data["batch_id"] is None and data["side_effects"] == []
     assert data["would_change"] == 1 and data["plan_hash"]
-    assert data["next"].startswith("finance_cli tax entry verify --year 2025 --readback ") and data["next"].endswith(" --commit")
-    assert shlex.split(data["next"])[-2].endswith("readback.json")
+    commit = data["commit_command"]
+    assert commit.startswith("finance_cli tax entry verify --year 2025 --readback ") and commit.endswith(" --commit --reason <reason>")
+    assert shlex.split(commit)[-4].endswith("readback.json")
     assert data["result"]["verify_ready"] is True and data["result"]["payments"]["ok"] is False  # extension payment is not in tax_payments
     assert data["result"]["ready"] is False and result["summary"]["ready"] is False
+    # Not ready: the next step is to correct the return and verify again, naming the untied payment.
+    assert data["next"] == commit.removesuffix(" --commit --reason <reason>")
+    assert "payment payment.us_fed.extension: $5,000.00 does not tie to a verified tax payment" in result["cli_report"]
     assert _count(conn, "ledger_batches") == batches
+
+
+def test_entry_verify_cli_report_names_each_delta_and_uncaptured_artifact(conn, tmp_path: Path) -> None:
+    _freeze_golden(conn)
+    _verified_payment(conn)
+    rows = [row for row in _golden_rows() if row["entry_key"] != "carryforward.capital_loss_lt"]
+    rows[0] = _row("schedule_c.line_1", 12_000_000)
+    result = _entry_verify(conn, tmp_path, _readback(rows, diagnostics=[]))
+    report = result["cli_report"]
+    assert "mismatched schedule_c.line_1: expected $125,000.00, read back $120,000.00" in report
+    assert "missing carryforward.capital_loss_lt: expected $3,500.00, not in the readback" in report
+    assert "Pre-send artifacts not captured in this readback" in report and 'diagnostics -> "diagnostics": [{"page_title"' in report
+    assert "Next: correct each difference in the tax software" in report
+    assert result["data"]["next"] == result["data"]["commit_command"].removesuffix(" --commit --reason <reason>")
+
+
+def test_entry_verify_compares_part_v_when_read_back_and_names_the_gap_when_not(conn, tmp_path: Path) -> None:
+    """Schedule C Part V travels as line 27b's statement rows; a readback without them is a named gap, not a delta."""
+    payload = _golden()
+    line_1 = next(entry for entry in payload["entry_payload"] if entry["entry_key"] == "schedule_c.line_1")
+    payload["entry_payload"].append({
+        **line_1, "entry_key": "schedule_c.line_27b", "amount_cents": 85_100, "provenance_ids": ["t-saas", "t-course"],
+        "statement_rows": [{"label": "Software & Subscriptions", "amount_cents": 57_600, "source_ids": ["t-saas"]},
+                           {"label": "Education & Training", "amount_cents": 27_500, "source_ids": ["t-course"]}],
+    })
+    _freeze_golden(conn, payload)
+    line_27b = _row("schedule_c.line_27b", 85_100, title="Business Expenses")
+
+    gap = _entry_verify(conn, tmp_path, _readback([*_golden_rows(), line_27b]), name="no_part_v.json")
+    assert gap["data"]["result"]["verify_ready"] is True
+    assert gap["data"]["result"]["counts"]["statements_not_read_back"] == 1
+    assert ("Not read back: schedule_c.line_27b Schedule C Part V (Software & Subscriptions $576.00; "
+            "Education & Training $275.00)") in gap["cli_report"]
+
+    read_back = [{"label": "Education & Training", "amount_cents": 27_500},
+                 {"description": "Software & Subscriptions", "readback_value_cents": 57_600}]
+    same = _entry_verify(conn, tmp_path, _readback([*_golden_rows(), {**line_27b, "statement_rows": read_back}]),
+                         name="part_v.json")
+    assert same["data"]["result"]["verify_ready"] is True
+    assert "Compared: schedule_c.line_27b Schedule C Part V" in same["cli_report"]
+
+    wrong = _entry_verify(conn, tmp_path, _readback([
+        *_golden_rows(), {**line_27b, "statement_rows": [{"label": "Software & Subscriptions", "amount_cents": 85_100}]},
+    ]), name="part_v_wrong.json")
+    assert wrong["data"]["result"]["verify_ready"] is False
+    assert [item["reason"] for item in wrong["data"]["result"]["mismatched"]] == ["statement_rows_differ"]
+    assert ("mismatched schedule_c.line_27b Part V: expected Software & Subscriptions $576.00; Education & Training "
+            "$275.00, read back Software & Subscriptions $851.00") in wrong["cli_report"]
 
 
 def test_entry_verify_ready_requires_the_payment_tie(conn, tmp_path: Path) -> None:
@@ -561,7 +615,8 @@ def test_entry_verify_commit_records_the_result_and_hash(conn, tmp_path: Path) -
     assert selector["verify"]["counts"]["matched"] == 6 and "matched" not in selector["verify"]  # compact record
     assert [p["entry_key"] for p in selector["payments"]] == ["payment.us_fed.extension"]
     assert selector["artifacts"] == {
-        "diagnostics": 1, "worksheets": 1, "summary_titles": [TITLE + "Federal Tax Summary"], "printed_return_sha256": "e" * 64
+        "diagnostics": 1, "worksheets": 1, "summary_titles": [TITLE + "Federal Tax Summary"], "printed_return_sha256": "e" * 64,
+        "summary_pages": [{"page_title": TITLE + "Federal Tax Summary", "text": True, "screenshot": True}],
     }
     latest = tax_review._latest_record(conn, tax_review.ENTRY_VERIFY_OP, YEAR)
     assert latest["batch_id"] == data["batch_id"] and latest["readback_sha256"] == data["readback_sha256"]
@@ -632,7 +687,7 @@ def test_entry_verify_error_paths(conn, tmp_path: Path) -> None:
 
 def test_bare_entry_verify_is_an_empty_preview(conn) -> None:
     result = tax_review.handle_entry_verify(_ns(year=None, command_name="tax.entry.verify"), conn)
-    assert result["data"]["next"] == "finance_cli tax entry verify --commit"
+    assert result["data"]["next"] == "finance_cli tax entry verify --readback <readback.json> --commit"
     assert result["data"]["would_change"] == 0 and result["data"]["side_effects"] == []
     assert _count(conn, "ledger_batches") == 0
 
@@ -662,15 +717,19 @@ def test_explainer_has_the_required_sections_with_labeled_estimates(conn) -> Non
 
     waterfall = explainer["profit_waterfall"]
     assert waterfall["status"] == "ok" and waterfall["net_profit_cents"] == 10_000_000
-    assert [step["label"] for step in waterfall["steps"]] == ["Gross receipts", "Gross income", "Total expenses", "Home office", "Net profit"]
-    assert waterfall["steps"][0] == {"line": "schedule_c.line_1", "label": "Gross receipts", "amount_cents": 15_000_000}
+    assert [step["label"] for step in waterfall["steps"]] == [
+        "Gross receipts or sales", "Gross income", "Total expenses", "Expenses for business use of your home",
+        "Net profit or (loss)",
+    ]
+    assert waterfall["steps"][0] == {"line": "schedule_c.line_1", "label": "Gross receipts or sales", "amount_cents": 15_000_000}
 
-    for name in ("se_tax", "qbi"):
-        estimate = explainer["estimates"][name]
-        assert estimate["mode"] == "estimate" and "estimate" in estimate["label"]
-        assert isinstance(estimate["amount_cents"], int) and estimate["amount_cents"] > 0
-    assert 1_400_000 < explainer["estimates"]["se_tax"]["amount_cents"] < 1_420_000  # 15.3% of 92.35% of $100,000
-    assert explainer["estimates"]["qbi"]["amount_cents"] <= 2_000_000
+    estimate = explainer["estimates"]["se_tax"]
+    assert estimate["mode"] == "estimate" and "estimate" in estimate["label"]
+    assert 1_400_000 < estimate["amount_cents"] < 1_420_000  # 15.3% of 92.35% of $100,000
+    # The QBI deduction's taxable-income cap needs the whole return, so the packet names its source, not a figure.
+    assert set(explainer["estimates"]) == {"se_tax"}
+    assert explainer["qbi_deduction"]["computed_by"] == "tax_software" and "amount_cents" not in explainer["qbi_deduction"]
+    assert explainer["qbi_deduction"]["summary"].startswith("QBI deduction: your tax software computes it on Form 8995")
     assert explainer["carryforwards"]["status"] == "ok" and explainer["carryforwards"]["items"] == []
     assert explainer["home_office_comparison"]["status"] in {"ok", "unavailable"}
     json.dumps(explainer)  # serializable as explainer.json
@@ -679,9 +738,9 @@ def test_explainer_has_the_required_sections_with_labeled_estimates(conn) -> Non
 def test_explainer_without_a_snapshot_keeps_its_shape_and_labels(conn) -> None:
     explainer = tax_review.build_explainer(conn, YEAR)
     assert explainer["profit_waterfall"]["status"] == "unavailable" and explainer["profit_waterfall"]["steps"] == []
-    for name in ("se_tax", "qbi"):
-        assert explainer["estimates"][name]["mode"] == "estimate"
-        assert explainer["estimates"][name]["amount_cents"] is None and explainer["estimates"][name]["status"] == "unavailable"
+    se_tax = explainer["estimates"]["se_tax"]
+    assert se_tax["mode"] == "estimate" and se_tax["amount_cents"] is None and se_tax["status"] == "unavailable"
+    assert explainer["qbi_deduction"]["computed_by"] == "tax_software"
     assert explainer["snapshot_sha256"] is None
 
 
@@ -714,20 +773,59 @@ def test_home_office_section_uses_the_comparison(conn, monkeypatch) -> None:
 def test_manifest_tracks_artifacts_and_completeness(conn, tmp_path: Path) -> None:
     _freeze_golden(conn)
     empty = tax_review.build_presend_packet(conn, YEAR)["manifest"]
-    assert empty["complete"] is False and empty["entry_verify"] is None and empty["reviewer_verdict"] is None
-    assert set(empty["missing"]) == {"diagnostics", "federal_summary", "worksheets", "printed_return"}
+    assert empty["artifact_fields_present"] is False and empty["entry_verify"] is None and empty["reviewer_verdict"] is None
+    assert set(empty["missing_artifact_fields"]) == {"diagnostics", "federal_summary", "worksheets", "printed_return"}
     assert empty["artifacts"]["explainer"]["present"] is True and empty["artifacts"]["explainer"]["sha256"] == tax_review._norm_sha(empty["explainer_sha256"])
     assert empty["artifacts"]["state_summary"]["required"] is False
 
     _verified_payment(conn)
     _entry_verify(conn, tmp_path, _readback(), commit=True)
     full = tax_review.build_presend_packet(conn, YEAR)["manifest"]
-    assert full["complete"] is True and full["missing"] == []
+    assert full["artifact_fields_present"] is True and full["missing_artifact_fields"] == []
     assert full["entry_verify"]["ready"] is True and full["entry_verify"]["counts"]["matched"] == 6
     assert full["artifacts"]["printed_return"]["sha256"] == "e" * 64
     assert [row["entry_key"] for row in full["payments_tie_table"]] == ["payment.us_fed.extension"] and full["payments_tie_table"][0]["ok"] is True
     assert full["totals_tie_table"][0]["entry_key"] == "schedule_c.line_1"
     assert full["deadline"]["jurisdiction"] == "federal" and full["snapshot"]["id"] == "tfs_golden"
+    scope = full["verification_scope"]
+    assert scope["verified"][0].startswith("6 of 6 entry keys read back from the tax software match the frozen payload: ")
+    assert "software totals tied to the payload: schedule_c.line_1" in scope["verified"]
+    assert any("field presence only" in line for line in scope["verified"])
+    assert scope["not_verified"][:3] == [
+        "federal adjusted gross income (AGI), taxable income and total tax",
+        "credits and eligibility for them (e.g. the earned income credit)",
+        "the refund or balance due",
+    ]
+    assert "does not mean the return is complete or verified" in tax_review.handle_presend_packet(_ns(), conn)["cli_report"]
+    assert full["artifacts"]["federal_summary"]["captured_as"] == "text and screenshot"
+    assert full["artifacts"]["federal_summary"]["title"] == "Federal tax summary page"
+
+
+def test_packet_says_a_text_only_summary_has_no_screenshot(conn, tmp_path: Path) -> None:
+    _freeze_golden(conn)
+    _verified_payment(conn)
+    text_only = _readback(summaries=[{"page_title": TITLE + "Federal Tax Summary", "text_sha256": "b" * 64, "key_values": {}}])
+    _entry_verify(conn, tmp_path, text_only, commit=True)
+    manifest = tax_review.build_presend_packet(conn, YEAR)["manifest"]
+    assert manifest["artifacts"]["federal_summary"]["captured_as"] == "text only (no screenshot)"
+    assert "Summary pages as captured: federal_summary: text only (no screenshot)." in tax_review.handle_presend_packet(_ns(), conn)["cli_report"]
+
+
+def test_packet_tells_how_to_record_captures_missing_from_an_older_readback_record(conn, tmp_path: Path) -> None:
+    _freeze_golden(conn)
+    _verified_payment(conn)
+    committed = _entry_verify(conn, tmp_path, _readback(), commit=True)
+    # A readback recorded before the product kept how each summary page was captured.
+    conn.execute(
+        "UPDATE ledger_batches SET selector_json = json_remove(selector_json, '$.artifacts.summary_pages') WHERE id = ?",
+        (committed["data"]["batch_id"],),
+    )
+    conn.commit()
+    report = tax_review.handle_presend_packet(_ns(), conn)["cli_report"]
+    assert (
+        "Summary pages as captured: federal_summary: not recorded by this readback; re-run tax entry verify to record how each "
+        "page was captured: finance_cli tax entry verify --year 2025 --readback <readback.json> --commit --reason <reason>."
+    ) in report
 
 
 def test_manifest_flags_each_missing_artifact(conn, tmp_path: Path) -> None:
@@ -736,8 +834,8 @@ def test_manifest_flags_each_missing_artifact(conn, tmp_path: Path) -> None:
     lacking = _readback(diagnostics=[], worksheets=[], printed_return=None, summaries=[])
     _entry_verify(conn, tmp_path, lacking, commit=True)
     manifest = tax_review.build_presend_packet(conn, YEAR)["manifest"]
-    assert set(manifest["missing"]) == {"diagnostics", "federal_summary", "worksheets", "printed_return"}
-    assert manifest["complete"] is False
+    assert set(manifest["missing_artifact_fields"]) == {"diagnostics", "federal_summary", "worksheets", "printed_return"}
+    assert manifest["artifact_fields_present"] is False
 
 
 def test_state_summary_is_required_with_a_state_return(conn, tmp_path: Path) -> None:
@@ -746,12 +844,27 @@ def test_state_summary_is_required_with_a_state_return(conn, tmp_path: Path) -> 
     _freeze_golden(conn)
     _verified_payment(conn)
     _entry_verify(conn, tmp_path, _readback(), commit=True)
-    assert tax_review.build_presend_packet(conn, YEAR)["manifest"]["missing"] == ["state_summary"]
+    assert tax_review.build_presend_packet(conn, YEAR)["manifest"]["missing_artifact_fields"] == ["state_summary"]
     ny = {"page_title": TITLE + "New York Tax Summary", "text_sha256": "f" * 64, "key_values": {}}
     both = _readback()
     both["summaries"].append(ny)
     _entry_verify(conn, tmp_path, both, commit=True, name="ny.json")
-    assert tax_review.build_presend_packet(conn, YEAR)["manifest"]["missing"] == []
+    assert tax_review.build_presend_packet(conn, YEAR)["manifest"]["missing_artifact_fields"] == []
+
+
+def test_an_untitled_or_misnamed_summary_page_satisfies_nothing_and_the_preview_states_the_shape(conn, tmp_path: Path) -> None:
+    tax_profile.set_fact(conn, YEAR, "identity.state", "CA", status="asserted", source="user")
+    conn.commit()
+    _freeze_golden(conn)
+    _verified_payment(conn)
+    readback = _readback(summaries=[{"text_sha256": "f" * 64}, {"title": "Federal Tax Summary", "text_sha256": "b" * 64}])
+    preview = _entry_verify(conn, tmp_path, readback)
+    report = preview["cli_report"]
+    assert 'federal_summary -> "summaries": [{"page_title": "Federal Tax Summary"}]' in report
+    assert 'state_summary -> "summaries": [{"page_title": "California Tax Summary"}]' in report
+    assert 'a page without a "page_title" counts for nothing' in report
+    _entry_verify(conn, tmp_path, readback, commit=True)
+    assert tax_review.build_presend_packet(conn, YEAR)["manifest"]["missing_artifact_fields"] == ["federal_summary", "state_summary"]
 
 
 def test_presend_packet_previews_then_records_and_can_write_files(conn, tmp_path: Path) -> None:
@@ -764,7 +877,7 @@ def test_presend_packet_previews_then_records_and_can_write_files(conn, tmp_path
     preview = tax_review.handle_presend_packet(_ns(output_dir=str(out_dir)), conn)
     data = preview["data"]
     assert data["dry_run"] is True and data["batch_id"] is None and data["side_effects"] == []
-    assert data["manifest"]["complete"] is True and {"profit_waterfall", "estimates"} <= set(data["explainer"])
+    assert data["manifest"]["artifact_fields_present"] is True and {"profit_waterfall", "estimates"} <= set(data["explainer"])
     assert data["next"] == f"finance_cli tax presend-packet --year 2025 --output-dir {shlex.quote(str(out_dir))} --commit"
     assert _count(conn, "ledger_batches") == batches and not out_dir.exists()
 
@@ -772,13 +885,14 @@ def test_presend_packet_previews_then_records_and_can_write_files(conn, tmp_path
     assert committed["data"]["batch_id"] and committed["data"]["packet_recorded"] is True
     assert sorted(Path(p).name for p in committed["data"]["files_written"]) == ["explainer.json", "manifest.json"]
     explainer = json.loads((out_dir / "explainer.json").read_text(encoding="utf-8"))
-    assert explainer["estimates"]["se_tax"]["mode"] == "estimate" and explainer["estimates"]["qbi"]["mode"] == "estimate"
+    assert explainer["estimates"]["se_tax"]["mode"] == "estimate" and "qbi" not in explainer["estimates"]
+    assert explainer["qbi_deduction"]["summary"].startswith("QBI deduction: your tax software computes it on Form 8995")
     assert json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))["explainer_sha256"] == data["manifest"]["explainer_sha256"]
 
     batch = conn.execute("SELECT op, rows_changed, selector_json FROM ledger_batches WHERE id = ?", (committed["data"]["batch_id"],)).fetchone()
     assert (batch["op"], batch["rows_changed"]) == ("tax.presend-packet", 0)
     selector = json.loads(batch["selector_json"])
-    assert selector["year"] == YEAR and selector["complete"] is True and selector["snapshot_sha256"] == data["manifest"]["snapshot"]["sha256"]
+    assert selector["year"] == YEAR and selector["artifact_fields_present"] is True and selector["snapshot_sha256"] == data["manifest"]["snapshot"]["sha256"]
     packet = tax_review._latest_record(conn, tax_review.PRESEND_PACKET_OP, YEAR)
     assert packet["batch_id"] == committed["data"]["batch_id"]
     assert tax_review.run_deterministic_checks(conn, YEAR)[7]["status"] == "pass"  # D8
@@ -794,7 +908,7 @@ def test_presend_packet_commit_requires_a_snapshot_and_a_reason(conn) -> None:
 def test_bare_presend_packet_is_an_empty_preview(conn) -> None:
     result = tax_review.handle_presend_packet(_ns(year=None, command_name="tax.presend-packet"), conn)
     assert result["data"]["next"] == "finance_cli tax presend-packet --commit"
-    assert result["data"]["side_effects"] == [] and result["data"]["manifest"]["complete"] is False
+    assert result["data"]["side_effects"] == [] and result["data"]["manifest"]["artifact_fields_present"] is False
     assert _count(conn, "ledger_batches") == 0
 
 
@@ -812,21 +926,31 @@ def test_a_stale_packet_no_longer_satisfies_d8(conn, tmp_path: Path) -> None:
 def test_handoff_message_incorporates_the_explainer_sections(conn) -> None:
     explainer = {
         "profit_waterfall": {"steps": [{"label": "Gross receipts", "amount_cents": 15_000_000}, {"label": "Net profit", "amount_cents": 10_000_000}]},
-        "estimates": {
-            "se_tax": {"label": "Self-employment tax (estimate)", "amount_cents": 1_412_955},
-            "qbi": {"label": "QBI deduction (estimate)", "amount_cents": 1_500_000},
-        },
+        "estimates": {"se_tax": {"label": "Self-employment tax (estimate)", "amount_cents": 1_412_955}},
+        "qbi_deduction": tax_review.build_explainer(conn, YEAR)["qbi_deduction"],
         "carryforwards": {"items": [{"item": "capital_loss_lt", "amount_cents": 350_000}]},
         "home_office_comparison": {"status": "ok", "preferred_method": "actual", "dollar_impact_cents": 12_345},
     }
-    status = {"status": "go", "verdict": "GO", "deadline": {"jurisdiction": "federal", "due_local": "2026-10-16T00:00:00-04:00", "tz": "America/New_York", "minutes_remaining": 15, "ack_required": True}}
+    status = {
+        "status": "go",
+        "verdict": "GO",
+        "deadline": {
+            "jurisdiction": "federal", "due_local": "2026-10-16T00:00:00-04:00", "tz": "America/New_York",
+            "due_display": tax_review.deadline_display("2026-10-15", "America/New_York"),
+            "minutes_remaining": 15, "ack_required": True,
+        },
+        "verification_scope": tax_review.verification_scope(conn, YEAR, None),
+    }
     message = tax_review.build_handoff_message(conn, YEAR, status, explainer)
     assert "PASSED (go)" in message and "Reviewer verdict: GO." in message
+    assert "this is not an independent verification of the finished return" in message
+    assert "NOT verified by the product (a reviewer or the user must check these):\n  - federal adjusted gross income (AGI)" in message
     assert "Profit waterfall: Gross receipts $150,000.00; Net profit $100,000.00." in message
-    assert "Self-employment tax (estimate): about $14,129.55." in message and "QBI deduction (estimate): about $15,000.00." in message
+    assert "Self-employment tax (estimate): about $14,129.55." in message
+    assert "QBI deduction: your tax software computes it on Form 8995" in message and "QBI deduction (estimate)" not in message
     assert "Carryforwards: capital_loss_lt $3,500.00." in message
     assert "Home office: the actual method is better by $123.45." in message
-    assert "Deadline (federal): 2026-10-16T00:00:00-04:00 (America/New_York); 15 minutes remaining." in message
+    assert "Deadline (federal): October 15, 2026, end of day, Eastern time; 15 minutes remaining." in message
     assert "acknowledged the deadline window" in message
 
 

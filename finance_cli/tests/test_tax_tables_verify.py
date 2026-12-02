@@ -12,7 +12,8 @@ from finance_cli.advisory.tax_tables import load_year
 from finance_cli.commands import tax_cmd
 from finance_cli.db import initialize_database
 
-# Every shipped entry carries as_of 2026-10-01 (schema.AS_OF_DEFAULT).
+# Shipped entries carry as_of 2026-10-01 (schema.AS_OF_DEFAULT) except the Schedule C line maps, re-checked against
+# the 2025 and 2026 forms on 2026-11-30.
 _AS_OF = date(2026, 10, 1)
 
 
@@ -51,10 +52,11 @@ def test_verify_stale_as_of_exits_one_with_next_command(monkeypatch, capsys) -> 
     assert payload["data"]["ok"] is False
     stale = _issues(payload, "stale_as_of")
     assert stale and all(issue["age_days"] == 120 for issue in stale)
+    assert "schedule_c_lines" not in {issue["key"] for issue in stale}  # 61 days old: fresh
     expected_next = "finance_cli tax tables verify --year 2025 --live-checklist"
     assert payload["data"]["next_command"] == expected_next
     assert payload["summary"]["next_command"] == expected_next
-    assert payload["summary"]["verified_ratio"] == 0.0
+    assert payload["summary"]["verified_ratio"] == round(1 / len(load_year(2025).entries), 4)
 
 
 def test_verify_age_exactly_90_days_is_fresh() -> None:

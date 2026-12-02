@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from finance_cli import tax_profile, tax_review
+from finance_cli.tests._tax_review_fixtures import synthetic_snapshots_match_the_books
 from finance_cli.db import connect, initialize_database
 from finance_cli.exceptions import ValidationError
 
@@ -42,6 +43,7 @@ def conn(tmp_path: Path, monkeypatch, clock):
     monkeypatch.setenv("FINANCE_CLI_DB", str(path))
     monkeypatch.setenv("FINANCE_CLI_DISABLE_DOTENV", "1")
     initialize_database(path)
+    synthetic_snapshots_match_the_books(monkeypatch)
     monkeypatch.setattr(tax_review, "_readiness_blockers", lambda _conn, _year: ([], None))
     with connect(path) as db:
         for year in (YEAR, YEAR + 1):
@@ -240,8 +242,18 @@ def test_jurisdiction_aliases(conn, alias: str, expected: str) -> None:
     assert result["due_date"] == "2026-04-15"
 
 
+def test_a_state_without_a_table_deadline_is_answered_as_not_checked(conn) -> None:
+    result = tax_review.compute_deadline(conn, YEAR, jurisdiction="CA")
+    assert result["checked"] is False and result["status"] == "not_checked"
+    assert result["past_deadline"] is None and result["ack_required"] is False and result["due_local"] is None
+    assert "not checked by the product" in result["message"]
+    assert tax_review.compute_deadline(conn, YEAR, jurisdiction="NY", now="2026-04-01T12:00:00-04:00")["checked"] is True
+
+
 def test_unsupported_jurisdiction_and_year_are_refused(conn) -> None:
-    assert _error(lambda: tax_review.compute_deadline(conn, YEAR, jurisdiction="CA")).error_code == "unsupported_jurisdiction"
+    err = _error(lambda: tax_review.compute_deadline(conn, YEAR, jurisdiction="XX"))
+    assert err.error_code == "unsupported_jurisdiction"
+    assert err.next_steps == [f"finance_cli tax deadline --year {YEAR} --jurisdiction federal"]
     assert _error(lambda: tax_review.compute_deadline(conn, 2019)).error_code == "unsupported_tax_year"
 
 
@@ -283,6 +295,31 @@ def test_deadline_handler_defaults_to_federal_and_flags_past_deadlines(conn, clo
     assert "has passed" in result["cli_report"]
 
 
+def test_deadline_says_which_timezone_it_assumed_until_intake_records_one(conn, capsys) -> None:
+    from finance_cli.__main__ import main
+
+    assert main(["tax", "deadline", "--year", str(YEAR), "--format", "cli"]) == 0
+    assumed = capsys.readouterr().out
+    assert "deadline April 15, 2026, end of day, Eastern time (original due date)" in assumed
+    assert (
+        "Intake has no timezone recorded for you (identity.timezone), so this deadline is computed in "
+        "America/New_York, the IRS's; once intake records yours, deadlines use it."
+    ) in assumed
+
+    _facts(conn, tz="America/Los_Angeles", extended=None)
+    assert main(["tax", "deadline", "--year", str(YEAR), "--format", "json"]) == 0
+    recorded = json.loads(capsys.readouterr().out)["data"]
+    assert (recorded["tz"], recorded["tz_note"]) == ("America/Los_Angeles", None)
+    assert "Intake has no timezone" not in tax_review.handle_deadline(_ns(jurisdiction="federal"), conn)["cli_report"]
+
+
+def test_deadline_handler_answers_a_state_the_tables_do_not_cover(conn) -> None:
+    result = tax_review.handle_deadline(_ns(jurisdiction="CA"), conn)
+    assert result["summary"]["status"] == "not_checked"
+    assert "CA filing deadline for tax year 2025 is not checked by the product" in result["cli_report"]
+    assert "CA tax agency" in result["cli_report"]
+
+
 # ---------------------------------------------------------------------------
 # D7 / G6 through the gate
 # ---------------------------------------------------------------------------
@@ -295,8 +332,9 @@ def _entry(key: str, cents: int) -> dict[str, Any]:
     }
 
 
-def _reviewed(conn, tmp_path: Path) -> dict[str, Any]:
-    """Freeze, verify, build the packet and submit a clean GO verdict at the current (frozen) time."""
+def _reviewed(conn, tmp_path: Path, *, state_summary: str | None = None, version: int = 1) -> dict[str, Any]:
+    """Freeze (snapshot ``version``), verify, build the packet and submit a clean GO verdict at the current (frozen) time."""
+    snapshot_id = f"tfs_dl_{version}"
     payload = {
         "entry_payload": [_entry("schedule_c.line_1", 12_500_000)],
         "do_not_enter": ["se_tax", "nol_as_deduction"],
@@ -304,13 +342,14 @@ def _reviewed(conn, tmp_path: Path) -> dict[str, Any]:
         "elections": [],
         "expected_totals": [],
         "snapshot": {"id": None, "sha256": "sha256:" + "0" * 64},
+        "version": version,
     }
     digest = "sha256:" + hashlib.sha256(json.dumps(payload).encode()).hexdigest()
-    payload["snapshot"] = {"id": "tfs_dl_1", "sha256": digest}
+    payload["snapshot"] = {"id": snapshot_id, "sha256": digest}
     conn.execute(
         "INSERT INTO tax_filing_snapshots (id, tax_year, version, ledger_fingerprint, profile_fingerprint, sha256, payload_json, markdown, tables_used_json, blockers_json, frozen)"
-        " VALUES ('tfs_dl_1', ?, 1, 'l', 'p', ?, ?, '# md', '[]', '[]', 1)",
-        (YEAR, digest, json.dumps(payload)),
+        " VALUES (?, ?, ?, 'l', 'p', ?, ?, '# md', '[]', '[]', 1)",
+        (snapshot_id, YEAR, version, digest, json.dumps(payload)),
     )
     conn.commit()
     readback = {
@@ -318,7 +357,8 @@ def _reviewed(conn, tmp_path: Path) -> dict[str, Any]:
             {"entry_key": "schedule_c.line_1", "page_title": TITLE + "Schedule C", "saved_at": "2026-10-15T20:00:00Z", "readback_text": "$125,000",
              "readback_value_cents": 12_500_000, "status": "matched", "screenshot": "s.png", "sha256": "a" * 64}
         ],
-        "summaries": [{"page_title": TITLE + "Federal Tax Summary", "text_sha256": "b" * 64, "key_values": {}}],
+        "summaries": [{"page_title": TITLE + "Federal Tax Summary", "text_sha256": "b" * 64, "key_values": {}}]
+        + ([{"page_title": state_summary, "text_sha256": "f" * 64, "key_values": {}}] if state_summary else []),
         "diagnostics": [{"page_title": TITLE + "Diagnostics", "text_sha256": "c" * 64}],
         "worksheets": [{"page_title": TITLE + "NOL Worksheet", "text_sha256": "d" * 64}],
         "printed_return": {"path": "return.pdf", "sha256": "e" * 64},
@@ -337,6 +377,7 @@ def _reviewed(conn, tmp_path: Path) -> dict[str, Any]:
     }
     verdict_path = tmp_path / "verdict.json"
     verdict_path.write_text(json.dumps(verdict), encoding="utf-8")
+    tax_review.handle_review_plan(_ns(commit=True, reason="request review"), conn)
     return tax_review.handle_review_submit(_ns(commit=True, reason="submit", file=str(verdict_path)), conn)
 
 
@@ -359,6 +400,10 @@ def test_inside_the_buffer_window_g6_needs_the_ack_and_past_the_deadline_nothing
     assert late["conditions"]["G6"] is False and late["can_hand_off"] is False
     assert late["deadline"]["past_deadline"] is True
     assert any(blocker["code"] == "D7" and blocker["gate"] == "G6" for blocker in late["blockers"])
+    # The finding's summary stays the item identity; due_display is the date the user knows.
+    [finding] = {check["id"]: check for check in tax_review.run_deterministic_checks(conn, YEAR)}["D7"]["findings"]
+    assert finding["summary"] == "D7: federal filing deadline 2026-10-16T00:00:00-04:00 has passed"
+    assert finding["due_display"] == "October 15, 2026, end of day, Eastern time"
 
 
 def test_handoff_inside_the_window_requires_ack_deadline(conn, tmp_path: Path, clock) -> None:
@@ -385,6 +430,122 @@ def test_d7_passes_before_the_deadline_and_cites_the_table_source(conn, tmp_path
     checks = {check["id"]: check for check in tax_review.run_deterministic_checks(conn, YEAR)}
     assert checks["D7"]["status"] == "pass"
     assert checks["D7"]["evidence"][0] == {"kind": "url", "ref": FEDERAL_URL, "as_of": "2026-10-01"}
+
+
+def _ca_reviewed(conn, tmp_path: Path) -> None:
+    tax_profile.set_fact(conn, YEAR, "identity.state", "CA", status="asserted", source="user")
+    _facts(conn, extended=False)
+    _reviewed(conn, tmp_path, state_summary=TITLE + "California Tax Summary")
+
+
+def test_an_unchecked_state_deadline_is_an_open_non_blocking_item_listed_by_gate_and_handoff(conn, tmp_path: Path) -> None:
+    _ca_reviewed(conn, tmp_path)  # frozen clock: 2026-04-01, before the federal deadline
+    status = tax_review.gate_status(conn, YEAR)
+    assert status["can_hand_off"] is True and status["blockers"] == []
+    [item] = status["non_blocking"]
+    assert item["check_id"] == "D7" and item["severity"] == "major" and item["item_id"]
+    assert item["summary"] == "D7: CA filing deadline is not checked by the product; check it yourself with the CA tax agency"
+    report = tax_review.handle_gate(_ns(), conn)["cli_report"]
+    assert "Open but not blocking the handoff: 1" in report and f"--item {item['item_id']} --action answered" in report
+
+    handoff = tax_review.handle_handoff(_ns(gate="send", commit=True, reason="go"), conn)
+    assert f"- [major] {item['summary']}" in handoff["data"]["handoff_message"]
+
+
+def test_an_unchecked_state_deadline_never_blocks_and_the_user_acknowledges_it(conn, tmp_path: Path, clock) -> None:
+    _ca_reviewed(conn, tmp_path)
+    clock.now = _utc(2026, 12, 1, 6, 0)  # past the federal deadline
+    late = tax_review.gate_status(conn, YEAR)
+    assert [blocker["code"] for blocker in late["blockers"]] == ["D7"]
+    assert "federal filing deadline" in late["blockers"][0]["summary"]
+    item_id = late["non_blocking"][0]["item_id"]
+    tax_review.handle_review_plan(_ns(commit=True, reason="request review"), conn)
+    preview = tax_review.handle_review_submit(_ns(file=str(tmp_path / "verdict.json")), conn)["cli_report"]
+    assert "1 item(s) to open:" in preview
+    assert "  open [blocker] D7: federal filing deadline 2026-04-16T00:00:00-04:00 has passed" in preview
+    assert f"  already open, kept: {item_id} [major] D7: CA filing deadline is not checked" in preview
+    tax_review.handle_review_disposition(
+        _ns(item=item_id, action="waive", by="user", user_ack="I checked the CA deadline myself", rationale="user checked", commit=True, reason="ack"),
+        conn,
+    )
+    assert tax_review.gate_status(conn, YEAR)["non_blocking"] == []
+
+
+def _waive_d7(conn) -> str:
+    item = next(item for item in tax_review.gate_status(conn, YEAR)["open_items"] if item["check_id"] == "D7")
+    tax_review.handle_review_disposition(
+        _ns(item=item["id"], action="waive", by="user", user_ack="I choose to file late", rationale="late filing accepted",
+            amendment_plan='{"if_wrong": "amend", "owner": "user", "evidence_needed": "none"}', commit=True, reason="waive"),
+        conn,
+    )
+    return item["id"]
+
+
+def test_a_deadline_waiver_holds_for_its_version_and_lapses_after_a_re_freeze(conn, tmp_path: Path, clock) -> None:
+    _facts(conn, extended=False)
+    clock.now = _utc(2026, 12, 1, 6, 0)  # past the federal deadline
+    _reviewed(conn, tmp_path)
+    item_id = _waive_d7(conn)
+    assert tax_review.gate_status(conn, YEAR)["can_hand_off"] is True
+
+    # Unchanged snapshot and readback: a re-review keeps the waiver.
+    tax_review.handle_review_plan(_ns(commit=True, reason="request review"), conn)
+    again = tax_review.handle_review_submit(_ns(commit=True, reason="re-review", file=str(tmp_path / "verdict.json")), conn)
+    assert again["data"]["state"] == "REVIEWED"
+    status = tax_review.gate_status(conn, YEAR)
+    assert status["can_hand_off"] is True and status["status"] == "waived"
+
+    # Re-freeze: the waiver was decided on the earlier version, so D7 is open again and needs a fresh decision.
+    _reviewed(conn, tmp_path, version=2)
+    lapsed = tax_review.gate_status(conn, YEAR)
+    assert lapsed["can_hand_off"] is False
+    [item] = [item for item in lapsed["open_items"] if item["check_id"] == "D7"]
+    assert item["id"] == item_id and item["recorded_status"] == "waived"
+    assert item["lapsed"] == "waived for an earlier version - needs a fresh decision"
+    assert any(b["code"] == "D7" and "needs a fresh decision" in b["summary"] for b in lapsed["blockers"])
+    assert "needs a fresh decision" in tax_review.handle_gate(_ns(), conn)["cli_report"]
+    assert tax_review.handle_review_plan(_ns(), conn)["data"]["work_order"]["open_prior_items"][0]["lapsed"] == item["lapsed"]
+    manifest = tax_review.build_presend_packet(conn, YEAR)["manifest"]
+    assert manifest["decisions_needing_fresh_decision"][0]["item_id"] == item_id
+    assert f"Needs a fresh decision: {item_id}" in tax_review.handle_presend_packet(_ns(), conn)["cli_report"]
+
+    # A fresh decision on the same item, for this version, clears it; the handoff lists only that waiver.
+    assert _waive_d7(conn) == item_id
+    assert tax_review.gate_status(conn, YEAR)["can_hand_off"] is True
+    message = tax_review.handle_handoff(_ns(gate="send"), conn)["data"]["handoff_message"]
+    assert message.count('you said: "I choose to file late"') == 1
+    assert "(Decided again for this version; the earlier decision was for snapshot tfs_dl_1 (version 1).)" in message
+    assert "This restates your decision" not in message
+
+
+def test_the_packet_and_gate_label_a_verdict_with_its_snapshot_and_mark_it_superseded(conn, tmp_path: Path) -> None:
+    _facts(conn, extended=False)
+    _reviewed(conn, tmp_path)
+    verdict = tax_review.build_presend_packet(conn, YEAR)["manifest"]["reviewer_verdict"]
+    assert verdict["snapshot_id"] == "tfs_dl_1" and verdict["superseded"] is False
+    payload = {"entry_payload": [], "snapshot": {"id": "tfs_dl_2", "sha256": "sha256:" + "9" * 64}}
+    conn.execute(
+        "INSERT INTO tax_filing_snapshots (id, tax_year, version, ledger_fingerprint, profile_fingerprint, sha256, payload_json, markdown, tables_used_json, blockers_json, frozen)"
+        " VALUES ('tfs_dl_2', ?, 2, 'l', 'p', ?, ?, '# md', '[]', '[]', 1)",
+        (YEAR, "sha256:" + "9" * 64, json.dumps(payload)),
+    )
+    conn.commit()
+    superseded = tax_review.build_presend_packet(conn, YEAR)["manifest"]["reviewer_verdict"]
+    assert superseded["snapshot_id"] == "tfs_dl_1" and superseded["superseded"] is True
+    assert "for snapshot tfs_dl_1; superseded: snapshot tfs_dl_2 was frozen after it" in tax_review.handle_presend_packet(_ns(), conn)["cli_report"]
+    assert "superseded: snapshot tfs_dl_2" in tax_review.handle_gate(_ns(), conn)["cli_report"]
+
+
+def test_gate_after_handoff_points_to_recording_the_send(conn, tmp_path: Path) -> None:
+    _facts(conn, extended=False)
+    _reviewed(conn, tmp_path)
+    tax_review.handle_handoff(_ns(gate="send", commit=True, reason="go"), conn)
+    report = tax_review.handle_gate(_ns(), conn)["cli_report"]
+    assert "Handoff already issued" in report and "tax handoff --year" not in report
+    assert "Next: finance_cli tax gate-event record --year 2025 --type submitted --jurisdiction federal --at" in report
+    tax_review.handle_gate_event_record(_ns(event_type="submitted", jurisdiction="federal", commit=True, reason="sent"), conn)
+    report = tax_review.handle_gate(_ns(), conn)["cli_report"]
+    assert "recorded: submitted federal" in report and "--type <accepted|rejected>" in report
 
 
 # ---------------------------------------------------------------------------
@@ -415,6 +576,27 @@ def test_gate_event_preview_echoes_the_resolved_instant_and_writes_nothing(conn)
     )
     assert data["timeliness"]["on_time"] is False and data["timeliness"]["minutes_before_deadline"] == -1
     assert _count(conn, "tax_gate_events") == 0 and _count(conn, "ledger_batches") == 0
+
+
+def test_the_deadline_is_shown_as_the_due_date_the_user_knows(conn, capsys) -> None:
+    from finance_cli.__main__ import main
+
+    _facts(conn, tz="America/Los_Angeles")
+    assert main(["tax", "deadline", "--year", str(YEAR), "--format", "json"]) == 0
+    data = json.loads(capsys.readouterr().out)["data"]
+    assert data["due_local"] == "2026-10-16T00:00:00-07:00"  # the instant, for programs
+    assert data["due_display"] == "October 15, 2026, end of day, Pacific time"
+    assert main(["tax", "deadline", "--year", str(YEAR), "--format", "cli"]) == 0
+    report = capsys.readouterr().out
+    assert report.startswith("federal TY2025 deadline October 15, 2026, end of day, Pacific time (extended due date): ")
+    assert "2026-10-16T00:00:00" not in report
+
+    late = [
+        "tax", "gate-event", "record", "--year", str(YEAR), "--type", "submitted", "--jurisdiction", "federal",
+        "--at", "2026-12-01T16:13:30", "--tz", "America/Los_Angeles", "--format", "cli",
+    ]
+    assert main(late) == 0
+    assert "This is after the federal filing deadline (October 15, 2026, end of day, Pacific time)." in capsys.readouterr().out
 
 
 def test_gate_event_timeliness_before_the_deadline(conn) -> None:
@@ -487,21 +669,72 @@ def test_gate_event_validation(conn, tmp_path: Path) -> None:
     assert _count(conn, "tax_gate_events") == 0
 
 
-def test_gate_event_evidence_file_is_hashed(conn, tmp_path: Path) -> None:
+def test_gate_event_evidence_is_indexed_in_the_same_commit_and_the_manifest_finds_it(conn, tmp_path: Path, monkeypatch) -> None:
+    from finance_cli import agent_artifacts, tax_closeout
+
+    data_root = tmp_path / "data"
+    monkeypatch.setattr(agent_artifacts.config, "get_data_dir", lambda: data_root)
     _facts(conn)
-    proof = tmp_path / "accepted.txt"
-    proof.write_bytes(b"Your return has been accepted")
-    result = tax_review.handle_gate_event_record(
-        _ns(event_type="accepted", at="2026-10-16T09:00:00Z", evidence=str(proof), commit=True, reason="status page text"), conn
-    )
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    proof = archive / "accepted.txt"
+    data = b"Your return has been accepted"
+    proof.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    args = {"event_type": "accepted", "at": "2026-10-16T09:00:00Z", "evidence": str(proof)}
+
+    preview = tax_review.handle_gate_event_record(_ns(**args), conn)
+    assert f"Will index the evidence file into the agent artifact byte index: accepted.txt (sha256 {digest})." in preview["cli_report"]
+    assert _count(conn, "agent_artifacts") == 0 and _count(conn, "tax_gate_events") == 0
+
+    result = tax_review.handle_gate_event_record(_ns(**args, commit=True, reason="status page text"), conn)
     row = conn.execute("SELECT evidence_path, evidence_sha256 FROM tax_gate_events").fetchone()
-    assert row["evidence_path"] == str(proof)
-    assert row["evidence_sha256"] == hashlib.sha256(b"Your return has been accepted").hexdigest()
-    assert result["data"]["event"]["evidence_sha256"] == row["evidence_sha256"]
+    assert row["evidence_path"] == str(proof) and row["evidence_sha256"] == digest
+    assert result["data"]["event"]["evidence_sha256"] == digest
+    [artifact] = conn.execute("SELECT * FROM agent_artifacts").fetchall()
+    assert artifact["sha256"] == digest and (data_root / artifact["rel_path"]).read_bytes() == data
+    # One ledger batch holds both rows, so undo removes both.
+    tables = {r["table_name"] for r in conn.execute("SELECT table_name FROM ledger_batch_rows WHERE batch_id = ?", (result["data"]["batch_id"],))}
+    assert tables == {"agent_artifacts", "tax_gate_events"}
+
+    # The closeout manifest finds the file already indexed; a second event with it reuses the index entry.
+    manifest = tax_closeout.handle_closeout_manifest(_ns(dir=str(archive), commit=True, reason="archive"), conn)
+    assert manifest["data"]["batch_id"]
+    again = tax_review.handle_gate_event_record(_ns(**{**args, "event_type": "submitted"}), conn)
+    assert "already in the agent artifact byte index" in again["cli_report"] and _count(conn, "agent_artifacts") == 1
 
 
 def test_bare_gate_event_record_is_an_empty_preview(conn) -> None:
     result = tax_review.handle_gate_event_record(_ns(year=None, command_name="tax.gate-event.record"), conn)
-    assert result["data"]["next"] == "finance_cli tax gate-event record --commit"
+    assert result["data"]["next"] == "finance_cli tax gate-event record --type <event-type> --commit"
     assert result["data"]["would_change"] == 0 and result["data"]["side_effects"] == []
     assert _count(conn, "tax_gate_events") == 0 and _count(conn, "ledger_batches") == 0
+
+
+def test_a_re_review_keeps_one_state_deadline_item_cleared_one_way(conn, tmp_path: Path, capsys) -> None:
+    from finance_cli.__main__ import main
+
+    _ca_reviewed(conn, tmp_path)  # version 1 reviewed: the CA deadline the product does not check opens one item
+    [item] = tax_review.gate_status(conn, YEAR)["non_blocking"]
+    conn.commit()
+    main(["tax", "gate", "--year", "2025", "--format", "cli"])
+    gate = capsys.readouterr().out
+    assert "The product does not check this state's due date: the user looks it up with the state tax agency" in gate
+    assert f"--item {item['item_id']} --action answered" in gate and f"--item {item['item_id']} --action waive" not in gate
+    tax_review.handle_review_disposition(
+        _ns(item=item["item_id"], action="answered", evidence_ref="msg_ftb", rationale="The FTB site says my CA return is due 2026-10-15",
+            commit=True, reason="user checked the CA due date"),
+        conn,
+    )
+
+    # A second version and a second review: the same item, still answered, never a second one.
+    _reviewed(conn, tmp_path, state_summary=TITLE + "California Tax Summary", version=2)
+    again = tax_review.open_items(conn, YEAR, source="reviewer", items=[{"check_id": "D7", "severity": "major", "summary": item["summary"]}])
+    assert again[0]["deduped"] is True and again[0]["id"] == item["item_id"]
+    rows = conn.execute("SELECT id, status FROM tax_review_items WHERE summary LIKE 'D7: CA filing deadline%'").fetchall()
+    assert [(row["id"], row["status"]) for row in rows] == [(item["item_id"], "answered")]
+    status = tax_review.gate_status(conn, YEAR)
+    assert status["non_blocking"] == [] and status["can_hand_off"] is True
+    message = tax_review.handle_handoff(_ns(gate="send"), conn)["data"]["handoff_message"]
+    assert message.count("CA filing deadline is not checked") == 1
+    assert '-- you explained: "The FTB site says my CA return is due 2026-10-15" (said in msg_ftb).' in message

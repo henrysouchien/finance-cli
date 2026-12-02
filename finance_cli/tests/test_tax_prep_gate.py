@@ -15,7 +15,8 @@ from finance_cli.db import connect, initialize_database
 from finance_cli.exceptions import ValidationError
 
 YEAR = 2025
-ENABLE_COMMAND = f"finance_cli tax prep enable --year {YEAR} --ack-version v1 --commit"
+_ENABLE_REASON = "--reason 'user read and accepts the self-prep acknowledgement'"
+ENABLE_COMMAND = f"finance_cli tax prep enable --year {YEAR} --ack-version v1 --commit {_ENABLE_REASON}"
 
 
 @pytest.fixture()
@@ -97,7 +98,9 @@ def test_prep_enable_is_per_year(db_path: Path, capsys) -> None:
     _enable(capsys, year=YEAR)
     code, payload = _run(capsys, ["tax", "filing-export", "--year", str(YEAR - 1)])
     assert _is_prep_mode_required(code, payload), payload
-    assert payload["next_steps"][0] == f"finance_cli tax prep enable --year {YEAR - 1} --ack-version v1 --commit"
+    assert payload["next_steps"][0] == (
+        f"finance_cli tax prep enable --year {YEAR - 1} --ack-version v1 --commit {_ENABLE_REASON}"
+    )
 
 
 def test_prep_enable_preview_prints_exact_ack_text_and_writes_nothing(db_path: Path, capsys) -> None:
@@ -172,6 +175,8 @@ def test_prep_status_reports_mode_and_facts(db_path: Path, capsys) -> None:
     assert data["prep_mode"] is False
     assert data["prep_mode_fact"] is None
     assert data["prep_ack_fact"] is None
+    assert data["next"] == ENABLE_COMMAND
+    assert payload["cli_report"].endswith(f"prep mode is off.\nNext: {ENABLE_COMMAND}")
 
     _enable(capsys)
 
@@ -181,6 +186,8 @@ def test_prep_status_reports_mode_and_facts(db_path: Path, capsys) -> None:
     assert data["prep_mode"] is True
     assert data["prep_mode_fact"]["value"] == "self_prep"
     assert data["prep_ack_fact"]["value"]["version"] == "v1"
+    assert data["next"] == f"finance_cli tax intake next --year {YEAR}"
+    assert payload["cli_report"].endswith(f"Next: {data['next']}")
 
 
 @pytest.mark.parametrize("status", ["unknown", "declined"])
@@ -211,7 +218,7 @@ def test_every_gated_leaf_raises_prep_mode_required_when_unset(db_path: Path, ca
             code, payload = _run(capsys, [*leaves[name], *extra])
             assert _is_prep_mode_required(code, payload), f"{name} {extra}: {payload}"
             assert payload["next_steps"][0].startswith("finance_cli tax prep enable --year ")
-            assert payload["next_steps"][0].endswith(" --ack-version v1 --commit")
+            assert payload["next_steps"][0].endswith(f" --ack-version v1 --commit {_ENABLE_REASON}")
 
 
 def test_every_gated_leaf_passes_gate_once_enabled(db_path: Path, capsys) -> None:
@@ -335,20 +342,66 @@ def test_payments_verify_allowed_when_payment_year_prep_enabled_without_year_fla
     assert not _is_prep_mode_required(code, payload), payload
 
 
-def test_default_prep_year_is_the_last_completed_calendar_year() -> None:
+def test_prior_year_import_is_gated_on_the_year_being_prepared(db_path: Path, capsys) -> None:
+    """``--year`` is the prior return's own year; the import belongs to preparing the year after it."""
+    command = ["tax", "prior-year", "import", "--year", str(YEAR - 1)]
+    code, payload = _run(capsys, command)
+    assert _is_prep_mode_required(code, payload), payload
+    assert payload["next_steps"][0] == ENABLE_COMMAND  # the prepared year, not the prior return's year
+
+    _enable(capsys, year=YEAR - 1)  # acknowledging the prior year itself does not open it
+    code, payload = _run(capsys, command)
+    assert _is_prep_mode_required(code, payload), payload
+
+    _enable(capsys, year=YEAR)
+    code, payload = _run(capsys, command)
+    assert code == 0 and payload["data"]["dry_run"] is True, payload
+    assert payload["data"]["tax_year"] == YEAR - 1
+
+    # MCP reaches the same gate through gated_leaf_handler.
+    with connect() as conn:
+        result = tax_cmd.gated_leaf_handler("tax.prior-year.import")(Namespace(year=YEAR - 1, commit=False, reason=None), conn)
+        assert result["data"]["dry_run"] is True
+        tax_profile.set_fact(conn, YEAR, "prep.mode", "readiness", status="asserted", source="user")
+        with pytest.raises(ValidationError) as excinfo:
+            tax_cmd.gated_leaf_handler("tax.prior-year.import")(Namespace(year=YEAR - 1, commit=False, reason=None), conn)
+    assert excinfo.value.error_code == "prep_mode_required"
+
+
+def test_prior_year_and_carryforward_reads_stay_ungated_and_name_their_year(db_path: Path, capsys) -> None:
+    for argv, expected_year in ((["tax", "prior-year", "show", "--year", str(YEAR - 1)], YEAR - 1),
+                                (["tax", "carryforwards", "list", "--year", str(YEAR)], YEAR)):
+        code, payload = _run(capsys, argv)
+        assert code == 0 and not _is_prep_mode_required(code, payload), payload
+        assert payload["data"]["tax_year"] == expected_year
+    with pytest.raises(SystemExit):
+        cli_main.main(["tax", "prior-year", "import", "--help"])
+    assert "prior return's own tax year" in " ".join(capsys.readouterr().out.split())
+
+
+def test_default_prep_year_is_the_last_completed_year_of_the_local_date(monkeypatch) -> None:
     from datetime import date
 
-    from finance_cli.advisory.tax_tables import UnsupportedTaxYear, default_prep_year
+    from finance_cli.advisory.tax_tables import UnsupportedTaxYear
+    from finance_cli.commands import common
 
-    assert default_prep_year(date(2026, 11, 29)) == 2025
-    assert default_prep_year(date(2027, 1, 2)) == 2026
+    for today, year in ((date(2026, 11, 29), 2025), (date(2027, 1, 2), 2026)):
+        monkeypatch.setattr(common, "local_today", lambda today=today: today)
+        assert common.default_prep_year() == year
+    monkeypatch.setattr(common, "local_today", lambda: date(2029, 3, 1))
     with pytest.raises(UnsupportedTaxYear):
-        default_prep_year(date(2029, 3, 1))
+        common.default_prep_year()
 
 
-def test_prep_status_without_year_reports_the_last_completed_year(db_path: Path, capsys) -> None:
-    _enable(capsys, year=tax_cmd.default_prep_year())
+def test_prep_status_without_year_reports_the_last_completed_year(db_path: Path, capsys, monkeypatch) -> None:
+    from datetime import date
+
+    from finance_cli.commands import common
+
+    # The current year (2026) is unfinished: the return being prepared is 2025's.
+    monkeypatch.setattr(common, "local_today", lambda: date(2026, 11, 29))
+    _enable(capsys, year=2025)
     code, payload = _run(capsys, ["tax", "prep", "status"])
     assert code == 0, payload
-    assert payload["data"]["tax_year"] == tax_cmd.default_prep_year()
+    assert payload["data"]["tax_year"] == 2025
     assert payload["data"]["prep_mode"] is True

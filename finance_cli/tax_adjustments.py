@@ -21,11 +21,55 @@ from typing import Any
 from uuid import uuid4
 
 from . import rulings, tax_profile
-from .advisory.tax_tables import default_prep_year
+from .commands.common import default_prep_year
 from .exceptions import NotFoundError, ValidationError
 from .ledger_guard import LedgerPlan, LedgerRowChange, commit_plan, preview_plan
 
 VALID_KINDS = ("home_office", "reclass", "attested_item", "platform_tieout", "manual")
+
+# The form line an answered intake fact belongs on, in the form's words (the export label and the readiness finding).
+_FACT_LINES: dict[str, tuple[str, str, str]] = {
+    tax_profile.PREMIUMS_FACT_KEY: ("Schedule 1", "17", "self-employed health insurance"),
+}
+
+
+def adjustment_label(row: Any) -> str:
+    """An adjustment as the form names it: ``Schedule 1 line 17: self-employed health insurance``."""
+    known = _FACT_LINES.get(str(row.get("fact_key") or ""))
+    what = known[2] if known and (known[0], known[1]) == (str(row["form"]), str(row["line"])) else row.get("reason")
+    return f"{row['form']} line {row['line']}" + (f": {what}" if what else "")
+
+
+def _propose_command(year: int, fact_key: str, amount_cents: int) -> str:
+    form, line, _ = _FACT_LINES[fact_key]
+    return shlex.join([
+        "finance_cli", "tax", "adjustments", "propose", "--year", str(year), "--form", form, "--line", line,
+        "--amount-cents", str(amount_cents), "--kind", "attested_item", "--fact-key", fact_key,
+    ])
+
+
+def _unrecorded_fact_findings(conn, tax_year: int) -> list[dict[str, Any]]:
+    """An answered fact whose amount belongs on a form line (health premiums on Schedule 1 line 17) with no live
+    adjustment carrying it: the deduction would be left off the return. A rejected adjustment is the user's decision."""
+    carried = {row["fact_key"] for row in conn.execute(
+        "SELECT fact_key FROM tax_adjustments WHERE tax_year = ? AND supersedes_id IS NULL AND fact_key IS NOT NULL",
+        (int(tax_year),),
+    ).fetchall()}
+    findings = []
+    for fact_key, (form, line, what) in _FACT_LINES.items():
+        fact = tax_profile.get_fact(conn, tax_year, fact_key)
+        value = fact.get("value") if fact else None
+        cents = value.get("annual_cents") if isinstance(value, dict) else None
+        if fact_key in carried or not isinstance(cents, int) or isinstance(cents, bool) or cents <= 0:
+            continue
+        findings.append({
+            "kind": "fact_without_adjustment", "fact_key": fact_key, "adjustment_id": None,
+            "detail": (f"{fact_key} is answered (${cents / 100:,.2f}) but no {form} line {line} ({what}) adjustment "
+                       "carries it, so the return would leave it out. Propose it from the answer, then the user "
+                       "approves it."),
+            "next_command": _propose_command(tax_year, fact_key, cents),
+        })
+    return findings
 
 
 def compute_included_in_filing(row: Any) -> bool:
@@ -52,12 +96,13 @@ def list_approved_adjustments(conn, tax_year: int) -> list[dict[str, Any]]:
 
 
 def adjustment_warnings(conn, tax_year: int) -> list[dict[str, Any]]:
-    """Proposals are warnings, never filing inputs."""
+    """What keeps adjustments from the return: proposals not yet approved (never filing inputs) and answered facts
+    no adjustment carries. Each ``next_command`` is a preview that runs as printed."""
     return [{
         "kind": "proposed_adjustment", "adjustment_id": row["id"],
-        "detail": "Proposed filing adjustment is excluded until human approval.",
-        "next_command": f"finance_cli tax adjustments approve --year {tax_year} --id {row['id']} --commit --reason <reason>",
-    } for row in list_live_adjustments(conn, tax_year) if row["status"] == "proposed"]
+        "detail": f"Proposed {adjustment_label(row)} (${int(row['amount_cents']) / 100:,.2f}) is excluded until the user approves it.",
+        "next_command": f"finance_cli tax adjustments approve --year {tax_year} --id {row['id']}",
+    } for row in list_live_adjustments(conn, tax_year) if row["status"] == "proposed"] + _unrecorded_fact_findings(conn, tax_year)
 
 
 def _year(args) -> int:
@@ -123,7 +168,13 @@ def _finish(args, conn, leaf: str, plan: LedgerPlan, *, extra: dict[str, Any], a
     return {
         "data": data,
         "summary": {"dry_run": not commit, "would_change": data["would_change"]},
-        "cli_report": f"tax adjustments {leaf}: {'committed' if commit else 'preview; no changes written'}, {data['would_change']} row change(s).",
+        "cli_report": (
+            f"tax adjustments {leaf}: {'committed' if commit else 'preview; no changes written'}, "
+            f"{data['would_change']} row change(s)"
+            + "".join(f"; {adjustment_label(item)} ${int(item['amount_cents']) / 100:,.2f} ({item['id']})"
+                      for item in extra.get("adjustments") or [])
+            + ("." if commit else f". Next: {data['commit_command']}")
+        ),
     }
 
 
@@ -163,9 +214,22 @@ def handle_adjustments_propose(args, conn) -> dict[str, Any]:
     if prior is not None:
         rows.append(LedgerRowChange(table_name="tax_adjustments", row_pk=prior["id"], old=prior, new={"supersedes_id": adjustment_id}))
     plan = LedgerPlan(op="tax.adjustments.propose", selector={"year": year, "supersedes": prior_id}, reason=reason, rows=rows)
-    return _finish(args, conn, "propose", plan, actor=actor, extra={
-        "tax_year": year, "adjustment": serialize_adjustment(values), "superseded_id": prior_id,
+    commit = bool(getattr(args, "commit", False))
+    # The id is assigned when the proposal is saved; a preview names none, so nothing points at a row that never exists.
+    shown = serialize_adjustment(values if commit else {**values, "id": None})
+    result = _finish(args, conn, "propose", plan, actor=actor, extra={
+        "tax_year": year, "adjustment": shown, "superseded_id": prior_id,
     })
+    what = f"{adjustment_label(values)} ${amount / 100:,.2f} ({kind}{', from ' + values['fact_key'] if values['fact_key'] else ''})"
+    if commit:
+        approve = f"finance_cli tax adjustments approve --year {year} --id {adjustment_id}"
+        result["data"]["next"] = approve
+        result["cli_report"] = (f"tax adjustments propose TY{year}: proposed {adjustment_id}: {what}. It is left out of "
+                                f"the return until the user approves it: {approve} (preview, then the commit it prints).")
+    else:
+        result["cli_report"] = (f"tax adjustments propose TY{year}: preview, would propose {what}; no changes written "
+                                f"(the id is assigned when it is saved). Next: {result['data']['commit_command']}")
+    return result
 
 
 def _status_change(args, conn, status: str) -> dict[str, Any]:

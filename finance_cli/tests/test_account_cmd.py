@@ -174,6 +174,9 @@ def test_account_list_filters(tmp_path: Path, monkeypatch, capsys) -> None:
     assert code == 0
     assert [row["id"] for row in payload["data"]["accounts"]] == [schwab]
 
+    assert main(["account", "list", "--source", "schwab", "--format", "cli"]) == 0
+    assert f"  {schwab}  Charles Schwab" in capsys.readouterr().out
+
 
 def test_account_list_omits_import_rows_aliased_into_an_account(tmp_path: Path, monkeypatch, capsys) -> None:
     db_path = _setup_db(tmp_path, monkeypatch)

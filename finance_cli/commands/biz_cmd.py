@@ -25,10 +25,11 @@ from ..exceptions import ValidationError
 from ..ledger_guard import LedgerPlan, LedgerRowChange, canonical_mutation_envelope
 from ..models import cents_to_dollars
 from ..tax_bridge import (
+    contract_labor_next_commands as _contract_labor_next_commands,
+    contractor_rows_for_year as _contractor_rows_for_year,
     compute_home_office as _compute_home_office,
     has_home_split_rule_conflict as _has_home_split_rule_conflict,
     line_9_transaction_deduction as _line_9_transaction_deduction,
-    line_label_for_number as _line_label_for_number,
     mileage_rate_cents as _mileage_rate_cents,
     mileage_summary_payload as _mileage_summary_payload,
     mileage_totals as _mileage_totals,
@@ -38,7 +39,8 @@ from ..tax_bridge import (
     schedule_c_unmapped_rows as _schedule_c_unmapped_rows,
     unlinked_contract_labor as _unlinked_contract_labor,
 )
-from .common import attach_explain, fmt_dollars
+from ..use_type_plan import use_type_applies_sql
+from .common import attach_explain, default_prep_year, fmt_dollars
 
 _QUARTER_RE = re.compile(r"^(\d{4})-Q([1-4])$")
 _YEAR_RE = re.compile(r"^\d{4}$")
@@ -196,6 +198,9 @@ def register(subparsers, format_parent) -> None:
         choices=["individual", "llc", "partnership", "corporation"],
     )
     p_contractor_add.add_argument("--notes")
+    p_contractor_add.add_argument(
+        "--year", help="Tax year whose unlinked Contract Labor payments the next steps list (default: the year being prepared)"
+    )
     p_contractor_add.set_defaults(func=handle_contractor_add, command_name="biz.contractor_add")
 
     p_contractor_list = contractor_sub.add_parser("list", parents=[format_parent])
@@ -302,61 +307,6 @@ def _parse_year_or_default(raw_year: str | None, *, field_name: str = "year") ->
     return int(year)
 
 
-def _contractor_rows_for_year(
-    conn: sqlite3.Connection,
-    *,
-    tax_year: int,
-    include_inactive: bool,
-) -> list[dict[str, Any]]:
-    where_clause = "WHERE COALESCE(c.data_origin, 'user') = 'user'"
-    if not include_inactive:
-        where_clause += " AND c.is_active = 1"
-    rows = conn.execute(
-        f"""
-        SELECT c.id,
-               c.name,
-               c.tin_last4,
-               c.entity_type,
-               c.is_active,
-               c.notes,
-               COALESCE(SUM(CASE WHEN cp.tax_year = ? AND t.is_active = 1 THEN ABS(t.amount_cents) ELSE 0 END), 0) AS total_paid_cents,
-               COALESCE(SUM(CASE WHEN cp.tax_year = ? AND t.is_active = 1 AND cp.paid_via_card = 0 THEN ABS(t.amount_cents) ELSE 0 END), 0) AS non_card_paid_cents,
-               COALESCE(SUM(CASE WHEN cp.tax_year = ? AND t.is_active = 1 AND cp.paid_via_card = 1 THEN ABS(t.amount_cents) ELSE 0 END), 0) AS card_paid_cents,
-               COALESCE(SUM(CASE WHEN cp.tax_year = ? AND t.is_active = 1 THEN 1 ELSE 0 END), 0) AS payment_count
-          FROM contractors c
-          LEFT JOIN contractor_payments cp ON cp.contractor_id = c.id
-          LEFT JOIN transactions t ON t.id = cp.transaction_id
-          {where_clause}
-         GROUP BY c.id, c.name, c.tin_last4, c.entity_type, c.is_active, c.notes
-         ORDER BY c.name ASC
-        """,
-        (tax_year, tax_year, tax_year, tax_year),
-    ).fetchall()
-
-    threshold_cents = int(load_year(tax_year).form_1099_thresholds["nec_cents"])
-    contractor_rows: list[dict[str, Any]] = []
-    for row in rows:
-        non_card_paid_cents = int(row["non_card_paid_cents"] or 0)
-        entity_type = str(row["entity_type"] or "individual")
-        requires_1099 = non_card_paid_cents >= threshold_cents and entity_type != "corporation"
-        contractor_rows.append(
-            {
-                "id": str(row["id"]),
-                "name": str(row["name"] or ""),
-                "tin_last4": (str(row["tin_last4"]) if row["tin_last4"] is not None else None),
-                "entity_type": entity_type,
-                "is_active": int(row["is_active"] or 0),
-                "notes": (str(row["notes"]) if row["notes"] is not None else None),
-                "payment_count": int(row["payment_count"] or 0),
-                "total_paid_cents": int(row["total_paid_cents"] or 0),
-                "non_card_paid_cents": non_card_paid_cents,
-                "card_paid_cents": int(row["card_paid_cents"] or 0),
-                "requires_1099": bool(requires_1099),
-            }
-        )
-    return contractor_rows
-
-
 def _contractor_summary_payload(
     conn: sqlite3.Connection,
     *,
@@ -382,6 +332,7 @@ def _contractor_summary_payload(
         "contractors": contractors,
         "totals": totals,
         "unlinked_contract_labor": unlinked,
+        "next_commands": _contract_labor_next_commands(conn, tax_year=tax_year),
     }
 
 
@@ -591,16 +542,28 @@ def _compute_full_tax_summary(
     state = str(config.get("state", "") or "").strip().upper()
     home_office_blockers = snapshot.get("home_office", {}).get("blockers", [])
     reasons: list[dict[str, Any]] = list(home_office_blockers)
+    # These inputs are answered; it is the estimator that does not cover them, so each one's step is the estimate
+    # it can make.
+    schedule_c_only_command = f"finance_cli biz tax --year {tax_year} --schedule-c-only"
     if filing_status not in _ESTIMATE_FILING_STATUSES:
         reasons.append({"code": "unsupported_filing_status", "fact_key": "identity.filing_status",
-                        "message": f"Filing status {filing_status!r} is not modeled."})
+                        "message": (f"Filing status {filing_status!r} is not one this estimator models "
+                                    f"({', '.join(sorted(_ESTIMATE_FILING_STATUSES))}), so it estimates Schedule C "
+                                    "and self-employment tax only."),
+                        "next_command": schedule_c_only_command})
     if state not in {"", "NY", "NY-NYC"}:
         reasons.append({"code": "unsupported_state", "fact_key": "identity.state",
-                        "message": f"State {state!r} is not modeled."})
+                        "message": (f"Your resident state is {state} (answered). This estimator models only New York "
+                                    f"state tax, so it estimates Schedule C and self-employment tax only; "
+                                    f"the {state} return is figured in your tax software."),
+                        "next_command": schedule_c_only_command})
     other_income = tax_profile.get_fact(conn, tax_year, "business.other_income_types")
     if other_income is not None and other_income["value"]:
         reasons.append({"code": "other_income_types", "fact_key": "business.other_income_types",
-                        "message": "Income outside this Schedule C is not modeled."})
+                        "message": ("Your answers list income outside this Schedule C "
+                                    f"({', '.join(map(str, other_income['value']))}). This estimator does not model "
+                                    "it, so it estimates Schedule C and self-employment tax only."),
+                        "next_command": schedule_c_only_command})
     reasons.extend(tax_profile.validate_for_estimate(conn, tax_year))
     schedule_se = (_compute_se_tax(line_31_cents, config, tax_year)
                    if line_31_cents is not None else {"status": "not_modeled", "total_se_cents": None})
@@ -616,15 +579,7 @@ def _compute_full_tax_summary(
                ("health_insurance", "qbi", "federal", "ny_state", "nyc", "s_corp")},
         }
         if reasons and (not schedule_c_only or home_office_blockers):
-            fact_key = reasons[0].get("fact_key", "business.other_income_types")
-            summary["refusal"] = {
-                "reasons": reasons,
-                "next_command": reasons[0].get("next_command") or (
-                    f"tax intake answer --year {tax_year} --facts "
-                    f"'[{{\"fact_key\":\"{fact_key}\",\"value\":<answer>}}]' --commit --reason '<reason>' "
-                    f"| biz tax --year {tax_year} --schedule-c-only"
-                ),
-            }
+            summary["refusal"] = {"reasons": reasons, "next_command": reasons[0]["next_command"]}
         return summary
     standard_deduction_cents = int(tables.standard_deduction[filing_status])
     salary_override_cents = _int_or_default(config.get("analysis_salary_override_cents"), 0)
@@ -832,24 +787,34 @@ def _unclassified_count(
     start: date | None = None,
     end: date | None = None,
 ) -> int:
-    clauses = ["is_active = 1", "use_type IS NULL"]
+    """Active rows a use type applies to that have none (`use_type_plan.use_type_applies_sql`): card payments and
+    linked transfer legs are neither business nor personal, so they are never unclassified."""
+    clauses = ["t.is_active = 1", "t.use_type IS NULL", use_type_applies_sql(conn)]
     params: list[Any] = []
     if start is not None:
-        clauses.append("date >= ?")
+        clauses.append("t.date >= ?")
         params.append(start.isoformat())
     if end is not None:
-        clauses.append("date <= ?")
+        clauses.append("t.date <= ?")
         params.append(end.isoformat())
 
     row = conn.execute(
         f"""
         SELECT COUNT(*) AS cnt
-          FROM transactions
+          FROM transactions t
          WHERE {" AND ".join(clauses)}
         """,
         tuple(params),
     ).fetchone()
     return int(row["cnt"] or 0)
+
+
+def _unclassified_lines(unclassified_count: int, *, gap: bool = True) -> list[str]:
+    """The warning that rows still need a use type (`_unclassified_count`), after a blank line when ``gap``; nothing
+    when none do."""
+    if not unclassified_count:
+        return []
+    return [*([""] if gap else []), f"WARNING: Unclassified transactions (NULL use_type): {unclassified_count}"]
 
 
 def _fmt_expense(cents: int) -> str:
@@ -999,8 +964,7 @@ def _build_pl_cli(
                 f"{fmt_dollars(cents_to_dollars(int(row['delta_cents']))):>12}"
             )
 
-    lines.append("")
-    lines.append(f"WARNING: Unclassified transactions (NULL use_type): {unclassified_count}")
+    lines.extend(_unclassified_lines(unclassified_count))
     return "\n".join(lines)
 
 
@@ -1101,14 +1065,15 @@ def _build_tax_cli(
     snapshot: dict[str, Any],
     quarterly_breakdown: list[dict[str, Any]],
 ) -> str:
+    labels = load_year(tax_year).schedule_c_lines
     lines = [f"SCHEDULE C SUMMARY - Tax Year {tax_year} ({period_label})", "", "Part I: Income"]
     lines.append(
-        f"  Line 1   {'Gross receipts':<34} {fmt_dollars(cents_to_dollars(int(snapshot['line_1_gross_receipts_cents']))):>14}"
+        f"  Line 1   {labels['1']:<40} {fmt_dollars(cents_to_dollars(int(snapshot['line_1_gross_receipts_cents']))):>14}"
     )
-    lines.append(f"  Line 2   {'Returns and allowances':<34} {_fmt_cashflow_expense(int(snapshot['line_2_returns_cents'])):>14}")
-    lines.append(f"  Line 4   {'Cost of goods sold':<34} {_fmt_cashflow_expense(int(snapshot['line_4_cogs_cents'])):>14}")
+    lines.append(f"  Line 2   {labels['2']:<40} {_fmt_cashflow_expense(int(snapshot['line_2_returns_cents'])):>14}")
+    lines.append(f"  Line 4   {labels['4']:<40} {_fmt_cashflow_expense(int(snapshot['line_4_cogs_cents'])):>14}")
     lines.append(
-        f"  Line 7   {'Gross income':<34} {fmt_dollars(cents_to_dollars(int(snapshot['line_7_gross_income_cents']))):>14}"
+        f"  Line 7   {labels['7']:<40} {fmt_dollars(cents_to_dollars(int(snapshot['line_7_gross_income_cents']))):>14}"
     )
     lines.append("")
     lines.append("Part II: Expenses")
@@ -1123,18 +1088,18 @@ def _build_tax_cli(
             )
         else:
             value = fmt_dollars(cents_to_dollars(int(item["deductible_cents"])))
-        lines.append(f"  Line {item['line_number']:<4} {line_label:<34} {value:>14}")
+        lines.append(f"  Line {item['line_number']:<4} {line_label:<40} {value:>14}")
 
-    lines.append("  " + "-" * 58)
+    lines.append("  " + "-" * 64)
     lines.append(
-        f"  Line 28  {'Total expenses':<34} {fmt_dollars(cents_to_dollars(int(snapshot['line_28_total_expenses_cents']))):>14}"
+        f"  Line 28  {labels['28']:<40} {fmt_dollars(cents_to_dollars(int(snapshot['line_28_total_expenses_cents']))):>14}"
     )
     home_display = snapshot["line_30_home_office"] or "blocked (missing inputs)"
     net_profit = snapshot["line_31_net_profit_cents"]
     net_display = (fmt_dollars(cents_to_dollars(int(net_profit))) if net_profit is not None
                    else "blocked (missing inputs)")
-    lines.append(f"  Line 30  {'Home office deduction':<34} {home_display:>14}")
-    lines.append(f"  Line 31  {'Net profit (loss)':<34} {net_display:>14}")
+    lines.append(f"  Line 30  {labels['30']:<40} {home_display:>14}")
+    lines.append(f"  Line 31  {labels['31']:<40} {net_display:>14}")
     for blocker in snapshot.get("home_office", {}).get("blockers", []):
         lines.append(f"  BLOCKED: {blocker['message']}")
 
@@ -1499,7 +1464,7 @@ def handle_tax(
     for warning in snapshot.get("warnings", []):
         cli_lines.append(f"WARNING: {warning}")
     cli_lines.append("")
-    cli_lines.append(f"WARNING: Unclassified transactions (NULL use_type): {unclassified_count}")
+    cli_lines.extend(_unclassified_lines(unclassified_count, gap=False))
     cli_lines.extend(_tax_assumption_lines())
 
     payload = {
@@ -1716,8 +1681,7 @@ def handle_tax_setup(args, conn: sqlite3.Connection) -> dict[str, Any]:
     else:
         lines.append("")
         lines.append("No updates provided. Current config returned.")
-    lines.append("")
-    lines.append(f"WARNING: Unclassified transactions (NULL use_type): {unclassified_count}")
+    lines.extend(_unclassified_lines(unclassified_count))
 
     data = canonical_mutation_envelope(
         dry_run=not commit,
@@ -1777,7 +1741,7 @@ def _build_tax_package_markdown(
         )
     )
     lines.append("")
-    lines.append(f"WARNING: Unclassified transactions (NULL use_type): {unclassified_count}")
+    lines.extend(_unclassified_lines(unclassified_count, gap=False))
     lines.extend(_tax_assumption_lines())
     return "\n".join(lines)
 
@@ -1886,7 +1850,7 @@ def handle_tax_package(
         cli_report = "\n".join(
             [
                 f"Wrote tax package ({output_format}) to {output_path}",
-                f"WARNING: Unclassified transactions (NULL use_type): {unclassified_count}",
+                *_unclassified_lines(unclassified_count, gap=False),
                 *_tax_assumption_lines(),
             ]
         )
@@ -2010,7 +1974,7 @@ def handle_estimated_tax(args, conn: sqlite3.Connection) -> dict[str, Any]:
         cli_lines.append(f"  {due}")
     cli_lines.append("")
     cli_lines.append("Note: Rough estimate only; prior payments and safe-harbor rules are not included.")
-    cli_lines.append(f"WARNING: Unclassified transactions (NULL use_type): {unclassified_count}")
+    cli_lines.extend(_unclassified_lines(unclassified_count, gap=False))
     cli_lines.extend(_tax_assumption_lines())
 
     payload = {
@@ -2279,6 +2243,8 @@ def handle_contractor_add(args, conn: sqlite3.Connection) -> dict[str, Any]:
         (contractor_id, name, tin_last4, entity_type, notes),
     )
     conn.commit()
+    year = getattr(args, "year", None)
+    tax_year = _parse_year_or_default(year) if year else default_prep_year()
 
     return {
         "data": {
@@ -2293,7 +2259,11 @@ def handle_contractor_add(args, conn: sqlite3.Connection) -> dict[str, Any]:
             "id": contractor_id,
             "entity_type": entity_type,
         },
-        "cli_report": f"Added contractor {name} ({entity_type})",
+        "cli_report": "\n".join([
+            f"Added contractor {name} ({entity_type}), id {contractor_id}",
+            *(f"Next: {command}" for command in _contract_labor_next_commands(
+                conn, tax_year=tax_year, contractor_id=contractor_id)),
+        ]),
     }
 
 
@@ -2419,10 +2389,12 @@ def handle_contractor_link(args, conn: sqlite3.Connection) -> dict[str, Any]:
             "tax_year": tax_year,
             "paid_via_card": bool(paid_via_card),
         },
-        "cli_report": (
+        "cli_report": "\n".join([
             f"Linked transaction {transaction_id} to contractor {contractor_name} "
-            f"(paid_via_card={'yes' if paid_via_card else 'no'})"
-        ),
+            f"(paid_via_card={'yes' if paid_via_card else 'no'})",
+            *(f"Next: {command}" for command in _contract_labor_next_commands(
+                conn, tax_year=tax_year, contractor_id=contractor_id)),
+        ]),
     }
 
 
@@ -2460,6 +2432,14 @@ def handle_1099_report(args, conn: sqlite3.Connection) -> dict[str, Any]:
                 f"{int(row['payment_count']):>6} "
                 f"{('Yes' if row['requires_1099'] else 'No'):>6}"
             )
+        for row in contractors:
+            if row["requires_1099"]:
+                documents = row["issued_form_documents"]
+                lines.append(
+                    f"  {row['name']}: issued-form document on file: {', '.join(doc['name'] for doc in documents)} "
+                    "(the document, not a filing CashNerd verified)" if documents
+                    else f"  {row['name']}: no issued Form 1099-NEC or IRS receipt linked to their payments"
+                )
     else:
         lines.append("  (none)")
 
@@ -2469,8 +2449,9 @@ def handle_1099_report(args, conn: sqlite3.Connection) -> dict[str, Any]:
         lines.append(
             "WARNING: Unlinked Contract Labor spend: "
             f"{fmt_dollars(cents_to_dollars(int(unlinked['total_cents'])))} "
-            f"across {int(unlinked['txn_count'])} transaction(s)"
+            f"across {int(unlinked['txn_count'])} transaction(s); link each payment to the contractor it paid"
         )
+    lines.extend(f"Next: {command}" for command in summary_payload["next_commands"])
 
     payload = {
         "tax_year": tax_year,
@@ -2478,6 +2459,7 @@ def handle_1099_report(args, conn: sqlite3.Connection) -> dict[str, Any]:
         "contractors": contractors,
         "totals": totals,
         "unlinked_contract_labor": unlinked,
+        "next_commands": summary_payload["next_commands"],
     }
     return {
         "data": payload,
@@ -2581,8 +2563,7 @@ def handle_forecast(
             f"Note: Sparse data in {', '.join(sparse_months)} — revenue may be incomplete (sync lag or partial month)."
         )
 
-    lines.append("")
-    lines.append(f"WARNING: Unclassified transactions (NULL use_type): {unclassified_count}")
+    lines.extend(_unclassified_lines(unclassified_count))
 
     last_month_revenue = int(totals[-1]["cents"]) if totals else 0
     projected_next = trend_data.get("projected_next_month_cents")
@@ -2646,8 +2627,7 @@ def handle_runway(args, conn: sqlite3.Connection) -> dict[str, Any]:
     else:
         lines.append("  (none)")
 
-    lines.append("")
-    lines.append(f"WARNING: Unclassified transactions (NULL use_type): {unclassified_count}")
+    lines.extend(_unclassified_lines(unclassified_count))
 
     return {
         "data": {
@@ -2696,8 +2676,7 @@ def handle_seasonal(args, conn: sqlite3.Connection) -> dict[str, Any]:
             f"{str(row.get('confidence', 'none')):>7}  {bar}"
         )
 
-    lines.append("")
-    lines.append(f"WARNING: Unclassified transactions (NULL use_type): {unclassified_count}")
+    lines.extend(_unclassified_lines(unclassified_count))
 
     best_month = max(month_rows, key=lambda row: int(row.get("avg_revenue_cents", 0)), default=None)
     return {
@@ -2791,8 +2770,7 @@ def handle_cashflow(args, conn: sqlite3.Connection) -> dict[str, Any]:
             )
     else:
         lines.append("  (none)")
-    lines.append("")
-    lines.append(f"WARNING: Unclassified transactions (NULL use_type): {unclassified_count}")
+    lines.extend(_unclassified_lines(unclassified_count))
 
     return {
         "data": {

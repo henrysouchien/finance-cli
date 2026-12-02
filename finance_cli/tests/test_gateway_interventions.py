@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import logging
+import re
 import sqlite3
 import uuid
 from pathlib import Path
@@ -215,21 +216,42 @@ def test_gateway_injects_ranked_interventions_and_logs_fires(settings: GatewaySe
     assert {row["surface"] for row in rows} == {"agent_prompt"}
 
 
-def test_gateway_ranks_and_caps_agent_prompt_interventions(settings: GatewaySettings) -> None:
+def _prompt_pattern_ids(runtime: FakeChatRuntime) -> list[str]:
+    block = _render(runtime.system_prompt).split("<interventions>", 1)[1].split("</interventions>", 1)[0]
+    return re.findall(r"^\d+\. \[([A-Z]+-\d+)\]", block, flags=re.MULTILINE)
+
+
+def _dashboard_pattern_ids(db_path: Path) -> list[str]:
+    # What the summary router serves the Dashboard: the hero and action-queue slices of one engine run.
+    with connect(db_path) as conn:
+        result = intervention_engine.run_engine(conn, now=NOW)
+    shown = {item.pattern_id for surface in ("dashboard", "action_queue") for item in result.get_for_surface(surface)}
+    return [item.pattern_id for item in result.interventions if item.pattern_id in shown]
+
+
+def test_gateway_prompt_carries_what_the_dashboard_shows_in_rank_order(settings: GatewaySettings) -> None:
     db_path = _provision_and_seed(settings, "alice", _seed_multi_pattern)
 
     runtime = _build_runtime(settings, _request("alice"), "web")
 
-    rendered = _render(runtime.system_prompt)
-    d1_index = rendered.index("[D-1]")
-    c1_index = rendered.index("[C-1]")
-    d6_index = rendered.index("[D-6]")
-    assert d1_index < c1_index < d6_index
-    assert "[T-2]" not in rendered
-    assert "[C-5]" not in rendered
+    injected = _prompt_pattern_ids(runtime)
+    assert injected == _dashboard_pattern_ids(db_path)
+    assert injected.index("D-1") < injected.index("C-1") < injected.index("D-6")
     with connect(db_path) as conn:
         count = conn.execute("SELECT COUNT(*) AS cnt FROM intervention_log").fetchone()["cnt"]
-    assert int(count) == 3
+    assert int(count) == len(injected)
+
+
+def test_gateway_gives_every_turn_and_new_conversation_the_dashboard_set(settings: GatewaySettings) -> None:
+    db_path = _provision_and_seed(settings, "alice", _seed_multi_pattern)
+    dashboard = _dashboard_pattern_ids(db_path)
+
+    first_turn = _prompt_pattern_ids(_build_runtime(settings, _request("alice"), "web"))
+    second_turn = _prompt_pattern_ids(_build_runtime(settings, _request("alice"), "web"))
+    new_conversation = _prompt_pattern_ids(_build_runtime(settings, _request("alice"), "web"))
+
+    assert first_turn == second_turn == new_conversation == dashboard
+    assert _dashboard_pattern_ids(db_path) == dashboard
 
 
 def test_gateway_dedups_second_request_within_one_hour(settings: GatewaySettings) -> None:

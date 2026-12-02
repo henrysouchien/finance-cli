@@ -6,7 +6,6 @@ There is no silent year fallback: a year without shipped tables raises
 
 from __future__ import annotations
 
-from datetime import date
 from functools import lru_cache
 from typing import Any
 
@@ -57,20 +56,6 @@ def default_year(today: Any = None) -> int:
     return int(year)
 
 
-def last_completed_year(today: date | None = None) -> int:
-    """The year a return is prepared for: the last completed calendar year (no tables required)."""
-    return (today or date.today()).year - 1
-
-
-def default_prep_year(today: date | None = None) -> int:
-    """The tax year a prep command works on without ``--year``: ``last_completed_year``, with shipped tables.
-
-    ``default_year`` is the planning year (estimates, brackets, limits); a return is prepared for
-    a year that has ended.
-    """
-    return default_year(last_completed_year(today))
-
-
 __all__ = [
     "DEFAULT_TAX_YEAR",
     "SUPPORTED_TAX_YEARS",
@@ -78,6 +63,4 @@ __all__ = [
     "UnsupportedTaxYear",
     "YearTaxTables",
     "default_year",
-    "default_prep_year",
-    "last_completed_year",
 ]

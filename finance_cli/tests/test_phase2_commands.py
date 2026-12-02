@@ -65,15 +65,19 @@ def test_budget_commands_flow(tmp_path: Path, monkeypatch, capsys) -> None:
     assert len(status["data"]["status"]) == 1
     assert status["data"]["status"][0]["category_name"] == "Dining"
     assert status["data"]["status"][0]["group_name"] == "Dining"
-    assert status["cli_report"] == "Dining [Personal]: spent=45.00 budget=200.00 remaining=155.00"
+    # Early in a month the report opens with the month-in-progress note; the budget line itself is the last line.
+    assert status["cli_report"].splitlines()[-1] == "Dining [Personal]: spent=45.00 budget=200.00 remaining=155.00"
 
     forecast = _run_cli(["budget", "forecast", "--month", month], capsys)
     assert forecast["status"] == "success"
     assert len(forecast["data"]["forecast"]) == 1
     assert forecast["data"]["forecast"][0]["group_name"] == "Dining"
-    assert forecast["cli_report"] == (
-        f"Dining: forecast={forecast['data']['forecast'][0]['forecast']:.2f} budget=200.00"
-    )
+    # Run on today's date: in a month's first 3 days the line states spent so far instead of a forecast
+    # (``test_budget_alerts.test_the_first_days_of_a_month_are_too_few_to_project`` pins both cases).
+    row = forecast["data"]["forecast"][0]
+    assert (row["forecast"] is None) == (date.today().day <= 3)
+    figure = "spent=45.00" if row["forecast"] is None else f"forecast={row['forecast']:.2f}"
+    assert forecast["cli_report"].splitlines()[-1] == f"Dining: {figure} budget=200.00"
 
     alerts = _run_cli(["budget", "alerts", "--month", month], capsys)
     assert alerts["command"] == "budget.alerts"

@@ -8,7 +8,7 @@ import sqlite3
 from ..commands.common import fmt_dollars
 from ..models import cents_to_dollars
 from .context import InterventionContext
-from .helpers import complete_month_keys, income_by_stream
+from .helpers import card_paydown_advice_open, complete_month_keys, income_by_stream
 from .registry import (
     CFPDomain,
     CFPProcessStep,
@@ -612,21 +612,11 @@ def _bps_value_cents(amount_cents: int, bps: int) -> int:
     )
 
 
-def _has_active_card_paydown_flag(conn: sqlite3.Connection, *, account_id: str) -> bool:
-    row = conn.execute(
-        """
-        SELECT 1
-          FROM card_paydown_flags
-         WHERE account_id = ?
-           AND status = 'active'
-         LIMIT 1
-        """,
-        (account_id,),
-    ).fetchone()
-    return row is not None
-
-
-def _w3_debt_option(conn: sqlite3.Connection, cash_flow: _W3CashFlow) -> _W3Option | None:
+def _w3_debt_option(
+    conn: sqlite3.Connection,
+    ctx: InterventionContext,
+    cash_flow: _W3CashFlow,
+) -> _W3Option | None:
     rows = conn.execute(
         """
         SELECT a.id,
@@ -653,7 +643,7 @@ def _w3_debt_option(conn: sqlite3.Connection, cash_flow: _W3CashFlow) -> _W3Opti
     ).fetchall()
     for row in rows:
         account_id = str(row["id"])
-        if _has_active_card_paydown_flag(conn, account_id=account_id):
+        if not card_paydown_advice_open(conn, account_id=account_id, now=ctx.now):
             continue
         balance_cents = int(row["balance_cents"] or 0)
         amount_cents = min(cash_flow.surplus_cents, balance_cents)
@@ -926,7 +916,7 @@ def _best_w3_candidate(conn: sqlite3.Connection, ctx: InterventionContext) -> _W
     options = tuple(
         option
         for option in (
-            _w3_debt_option(conn, cash_flow),
+            _w3_debt_option(conn, ctx, cash_flow),
             _w3_retirement_option(conn, ctx, cash_flow),
             _w3_goal_option(conn, ctx, cash_flow),
         )

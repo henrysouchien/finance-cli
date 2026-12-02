@@ -506,7 +506,6 @@ def budget_alerts(
         "days_elapsed": days_elapsed,
         "days_remaining": days_remaining,
         "days_in_month": days_in_month,
-        "low_confidence": days_elapsed < 3,
         "pace_ready": pace_ready,
         "alerts": alerts,
         # "At risk", "warning" and "on track" are pace verdicts: none is counted without a pace.

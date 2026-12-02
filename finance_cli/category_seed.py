@@ -6,6 +6,8 @@ import uuid
 from typing import Any
 
 from .user_rules import CANONICAL_CATEGORIES, _CATEGORY_HIERARCHY as USER_RULES_CATEGORY_HIERARCHY
+from .advisory.tax_tables import SUPPORTED_TAX_YEARS
+from .db import SCHEDULE_C_SEED_ROWS, seed_schedule_c_map_for_year
 
 CATEGORY_HIERARCHY: dict[str, list[str]] = USER_RULES_CATEGORY_HIERARCHY
 
@@ -15,6 +17,7 @@ INCOME_NAMES: frozenset[str] = frozenset(
         "Income: Salary",
         "Income: Business",
         "Income: Other",
+        "Income: Interest",
     }
 )
 
@@ -154,3 +157,29 @@ def seed_canonical_categories(conn, *, dry_run: bool) -> dict[str, Any]:
         "would_update": updated if dry_run else 0,
         "expected_total": len(CANONICAL_CATEGORIES),
     }
+
+
+def seed_standard_ledger(conn, *, dry_run: bool) -> dict[str, Any]:
+    """Seed the standard ledger every user starts from (``setup init`` and per-user provisioning).
+
+    The canonical categories, then their Schedule C lines for every shipped tax year
+    (``db.seed_schedule_c_map_for_year``) so a new ledger's business rows reach the return; a category the user
+    already mapped keeps its line. ``schedule_c_map`` is lines added (would add, in a dry run) per year.
+    """
+    categories = seed_canonical_categories(conn, dry_run=dry_run)
+    schedule_c_map: dict[int, int] = {}
+    for year in sorted(SUPPORTED_TAX_YEARS):
+        if dry_run:
+            mapped = {
+                str(row[0]).strip().lower()
+                for row in conn.execute(
+                    "SELECT c.name FROM schedule_c_map m JOIN categories c ON c.id = m.category_id WHERE m.tax_year = ?",
+                    (year,),
+                )
+            }
+            schedule_c_map[year] = sum(1 for name, *_ in SCHEDULE_C_SEED_ROWS if name.strip().lower() not in mapped)
+        else:
+            schedule_c_map[year] = seed_schedule_c_map_for_year(conn, year)
+    if not dry_run:
+        conn.commit()
+    return {"categories": categories, "schedule_c_map": schedule_c_map}

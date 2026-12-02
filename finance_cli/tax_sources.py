@@ -27,12 +27,13 @@ import json
 import re
 import shlex
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .advisory.tax_tables import default_prep_year
+from .commands.common import default_prep_year
 from .exceptions import ConflictError, NotFoundError, ValidationError
 from .ledger_guard import LedgerPlan, canonical_mutation_envelope, commit_plan
 from .tax_constants import (
@@ -60,7 +61,8 @@ _MONTH_EVIDENCE_KINDS = frozenset({"statement_month", "activity_export", "attest
 _FORM_EVIDENCE_KINDS = frozenset({"tax_form", "attestation"})
 _MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
 _YEAR_RE = re.compile(r"^(\d{4})$")
-_CREDIT_ACCOUNT_TYPES = frozenset({"credit", "credit_card"})
+_CREDIT_ACCOUNT_TYPES = frozenset({"credit", "credit_card", "card"})  # = statement_totals' card kinds
+_CREDIT_SOURCE_KINDS = frozenset({"card", "store_card"})
 _INT_TEXT_RE = re.compile(r"^[+-]?\d+$")
 
 # Cell rank: higher is better evidence. Aggregation across accounts takes the minimum.
@@ -174,6 +176,42 @@ def _render_command(parts: list[str], options: list[tuple[str, Any]]) -> str:
 
 def _status_command(year: int | None) -> str:
     return f"finance_cli tax sources status --year {year}" if year is not None else "finance_cli tax sources status"
+
+
+def add_source_command(year: int) -> str:
+    """The step that records one institution in the year's inventory; angle-bracket values are the user's."""
+    return (
+        f"finance_cli tax sources add --year {year} --kind <{'|'.join(SOURCE_KINDS)}> "
+        f"--institution '<institution name>' --role <{'|'.join(SOURCE_ROLES)}> --reason '<why>'"
+    )
+
+
+_DATE_PLACEHOLDER = "<YYYY-MM-DD>"
+
+
+def update_source_command(
+    year: int,
+    source_id: str,
+    *,
+    opened_on: str | None = None,
+    closed_on: str | None = None,
+    reason: str | None = None,
+) -> str:
+    """The step that records a source's open/close dates; months outside them are not expected.
+
+    Without dates it is the preview that lists the source's unknown cells and the dated command.
+    """
+    options: list[tuple[str, Any]] = [("--year", year), ("--source", source_id)]
+    if opened_on is not None or closed_on is not None:
+        options += [("--opened-on", opened_on), ("--closed-on", closed_on), ("--commit", True), ("--reason", reason or "<why>")]
+    return _render_command(["tax", "sources", "update"], options)
+
+
+def count_sources(conn: sqlite3.Connection, year: int) -> int:
+    """How many institutions the year's inventory records (any status); none while the table is absent."""
+    if not _table_exists(conn, "tax_sources"):
+        return 0
+    return int(conn.execute("SELECT COUNT(*) FROM tax_sources WHERE tax_year = ?", (year,)).fetchone()[0])
 
 
 def _handler_result(data: dict[str, Any], report: str, summary: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -319,6 +357,45 @@ def _linked_account_ids(conn: sqlite3.Connection, source_id: str) -> list[str]:
     ]
 
 
+def account_roles(conn: sqlite3.Connection, year: int) -> dict[str, str]:
+    """The role (business, personal, mixed) the user gave the year's source covering each account.
+
+    A source covers the accounts linked to it; a source with no linked account covers the accounts at its
+    institution (the institution key candidate discovery matches accounts to sources by). An account two
+    sources cover with different roles, or only sources of role ``unknown``, has no role here.
+    """
+    sources = [
+        dict(row) for row in conn.execute(
+            "SELECT id, institution_name, role FROM tax_sources WHERE tax_year = ? AND status != 'not_applicable'",
+            (int(year),),
+        ).fetchall()
+    ]
+    if not sources:
+        return {}
+    patterns = _discovery_patterns(conn, int(year))
+    roles: dict[str, set[str]] = {}
+    unlinked_by_key: dict[str, list[dict[str, Any]]] = {}
+    for source in sources:
+        linked = _linked_account_ids(conn, source["id"])
+        for account_id in linked:
+            roles.setdefault(account_id, set()).add(source["role"])
+        if not linked:
+            key = _institution_key(_issuer_name(source["institution_name"], patterns))
+            unlinked_by_key.setdefault(key, []).append(source)
+    if unlinked_by_key:
+        for account in conn.execute("SELECT id, institution_name FROM accounts").fetchall():
+            if str(account["id"]) in roles:
+                continue
+            key = _institution_key(_issuer_name(str(account["institution_name"] or ""), patterns))
+            for source in unlinked_by_key.get(key, ()):
+                roles.setdefault(str(account["id"]), set()).add(source["role"])
+    return {
+        account_id: next(iter(found))
+        for account_id, found in roles.items()
+        if len(found) == 1 and next(iter(found)) != "unknown"
+    }
+
+
 def _row_form(row: Mapping[str, Any]) -> str | None:
     raw = row.get("detail_json")
     if not raw:
@@ -354,15 +431,19 @@ def _best_cell(rows: list[Mapping[str, Any]]) -> str:
     return _cell_label(best)
 
 
-def _aggregate_cell(rows: list[dict[str, Any]], accounts: list[str]) -> str:
-    source_level = [row for row in rows if row.get("account_id") is None]
+def _aggregate_cell(
+    rows: list[dict[str, Any]], accounts: list[str], derived: Mapping[str, str] | None = None
+) -> str:
+    """The cell's state: each linked account's best evidence (its own rows, the source-level rows, which speak for
+    every account of the source, and ``derived``: the account's state its imported records give), and the weakest
+    account decides."""
     if not accounts:
-        return _best_cell(source_level)
-    by_account: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        if row.get("account_id") is not None:
-            by_account.setdefault(str(row["account_id"]), []).append(row)
-    cells = [_best_cell(by_account.get(account) or source_level) for account in accounts]
+        return _best_cell([row for row in rows if row.get("account_id") is None])
+    cells = []
+    for account in accounts:
+        cell = _best_cell([row for row in rows if row.get("account_id") in (None, account)])
+        recorded = (derived or {}).get(account, "unknown")
+        cells.append(recorded if cell_rank(recorded) > cell_rank(cell) else cell)
     return min(cells, key=cell_rank)
 
 
@@ -373,21 +454,41 @@ def source_matrix(
     *,
     live_rows: list[dict[str, Any]] | None = None,
     linked_accounts: list[str] | None = None,
+    form_states: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+    statement_states: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, str], dict[str, str]]:
-    """Derive ``(month_cells, form_cells)`` for every expected month and form."""
+    """Derive ``(month_cells, form_cells)`` for every expected month and form.
+
+    A month cell, per linked account, is the stronger of its source evidence (the manifest's file, a mark) and the
+    account's imported statement for that month (``statement_totals.statement_month_states``: reconciled when its
+    rows tie to the statement's balances). A form cell is the stronger of its source evidence and the form's state
+    in the tax documents (``tax_doc_reconcile.source_form_states``: imported, tied by ``tax doc reconcile``, or
+    attested as never issued). Callers reading many sources pass both maps in."""
     source_id = str(_get(source_row, "id"))
     months, forms = expected_periods_for_source(source_row, tax_year)
     live = live_rows if live_rows is not None else _live_evidence(conn, source_id)
     linked = linked_accounts if linked_accounts is not None else _linked_account_ids(conn, source_id)
     accounts = sorted(set(linked) | {str(row["account_id"]) for row in live if row.get("account_id") is not None})
 
+    if months and accounts and statement_states is None:
+        from .statement_totals import statement_month_states
+
+        statement_states = statement_month_states(conn, tax_year)
     month_cells: dict[str, str] = {}
     for period in months:
         rows = [
             row for row in live if row["period"] == period and row["evidence_kind"] in _MONTH_EVIDENCE_KINDS
         ]
-        month_cells[period] = _aggregate_cell(rows, accounts)
+        derived = {
+            account: state["state"] for account in accounts
+            if (state := (statement_states or {}).get((account, period))) is not None
+        }
+        month_cells[period] = _aggregate_cell(rows, accounts, derived)
 
+    if forms and form_states is None:
+        from .tax_doc_reconcile import source_form_states
+
+        form_states = source_form_states(conn, tax_year)
     year_text = str(int(tax_year))
     form_cells: dict[str, str] = {}
     for form in forms:
@@ -398,7 +499,9 @@ def source_matrix(
             and row["evidence_kind"] in _FORM_EVIDENCE_KINDS
             and (_row_form(row) == form or (_row_form(row) is None and len(forms) == 1))
         ]
-        form_cells[form] = _aggregate_cell(rows, accounts)
+        evidence = _aggregate_cell(rows, accounts)
+        document = (form_states or {}).get((source_id, form), {}).get("state", "unknown")
+        form_cells[form] = document if cell_rank(document) > cell_rank(evidence) else evidence
     return month_cells, form_cells
 
 
@@ -412,6 +515,146 @@ def compute_source_rollup(source_row: Any, month_cells: Mapping[str, str], form_
     if all(cell == "reconciled" for cell in cells):
         return "complete_verified"
     return "complete_with_attestations"
+
+
+_DATE_FIX_DETAIL = {
+    ("opened_on",): "record the date it opened",
+    ("closed_on",): "record the date it closed",
+}
+
+
+def unknown_cells(
+    year: int,
+    source_row: Any,
+    month_cells: Mapping[str, str],
+    form_cells: Mapping[str, str],
+    ledger_rows: Mapping[str, int],
+) -> list[dict[str, Any]]:
+    """Every expected cell still ``unknown``, each with the step that clears it.
+
+    A month clears by recording the source's open (close) date only when that date is needed and
+    unknown: the date is not recorded yet, a later (earlier) month has evidence, and the books show
+    no activity on the source's accounts that month (activity means the account was open). Every
+    other unknown month, and an expected form, clears only by recording its evidence. A
+    ``not_applicable`` source expects nothing.
+    """
+    if _get(source_row, "status") == "not_applicable":
+        return []
+    source_id = str(_get(source_row, "id"))
+    covered = sorted(period for period, cell in month_cells.items() if cell != "unknown")
+    acquire = _render_command(
+        ["ingest", "manifest", "sync-evidence"], [("--dir", "<folder with the downloaded statements>"), ("--year", year)]
+    )
+    cells: list[dict[str, Any]] = []
+    for period, cell in month_cells.items():
+        if cell != "unknown":
+            continue
+        flags: tuple[str, ...] = ()
+        if covered and not ledger_rows.get(period):
+            if period < covered[0] and not _clean(_get(source_row, "opened_on")):
+                flags = ("opened_on",)
+            elif period > covered[-1] and not _clean(_get(source_row, "closed_on")):
+                flags = ("closed_on",)
+        if flags:
+            detail = (f"no statement recorded and no activity in the books that month; if the account was not open "
+                      f"then, {_DATE_FIX_DETAIL[flags]}")
+            next_command = update_source_command(year, source_id, **{flag: _DATE_PLACEHOLDER for flag in flags})
+        else:
+            detail = "no statement recorded yet; acquire it and record it from the acquisition manifest"
+            next_command = acquire
+        cells.append(
+            {"family": "month", "period": period, "state": "unknown", "dates": list(flags), "detail": detail, "next": next_command}
+        )
+    for form, cell in form_cells.items():
+        if cell != "unknown":
+            continue
+        cells.append(
+            {
+                "family": "form",
+                "period": form,
+                "state": "unknown",
+                "dates": [],
+                "detail": "no form recorded; import it when it arrives, or record that none was issued",
+                "next": _render_command(["tax", "doc", "expected"], [("--year", year)]),
+            }
+        )
+    return cells
+
+
+def artifact_path(rows: list[Mapping[str, Any]], placeholder: str) -> str:
+    """The file a cell's evidence recorded (the manifest's folder and the file's name), else ``placeholder``."""
+    for row in reversed(rows):
+        relpath = _clean(row.get("artifact_relpath"))
+        if relpath is None:
+            continue
+        manifest = json.loads(row.get("detail_json") or "{}").get("manifest_path")
+        return str(Path(manifest).parent / relpath) if manifest else relpath
+    return placeholder
+
+
+def acquired_cells(
+    year: int,
+    source_row: Any,
+    month_cells: Mapping[str, str],
+    form_cells: Mapping[str, str],
+    live: list[Mapping[str, Any]],
+    form_states: Mapping[tuple[str, str], Mapping[str, Any]],
+    accounts: list[str],
+    statement_states: Mapping[tuple[str, str], Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Every expected cell ``acquired`` but not yet reconciled, each with the step that reconciles it.
+
+    A month reconciles once its statement is imported and the imported rows tie to the statement's balances
+    (``statement_totals.statement_month_states``); a month whose import does not tie names the tie-out that shows
+    the difference. A form reconciles when its imported copy is verified and ``tax doc reconcile`` ties it
+    (``tax_doc_reconcile.source_form_states``).
+    """
+    if _get(source_row, "status") == "not_applicable":
+        return []
+    source_id = str(_get(source_row, "id"))
+    institution = str(_get(source_row, "institution_name"))
+    cells: list[dict[str, Any]] = []
+    for period, cell in month_cells.items():
+        if cell != "acquired":
+            continue
+        untied = next((statement_states[(account, period)]["statement"] for account in accounts
+                       if statement_states.get((account, period), {}).get("state") == "acquired"), None)
+        if untied is not None:
+            figures = ", ".join(
+                f"{label} " + ("-" if (cents := untied[key]) is None
+                               else f"{'-' if cents < 0 else ''}${abs(cents) / 100:,.2f}")
+                for label, key in (("opening", "opening_cents"), ("rows", "net_cents"), ("closing", "closing_cents"))
+            )
+            detail = f"statement imported, but its rows do not tie to its balances ({untied['status']}: {figures})"
+            next_command = _render_command(["ingest", "tieout"], [("--year", year), ("--account-id", untied["account_id"])])
+        else:
+            # The statement still to import: never the file of an account whose import already ties.
+            rows = [row for row in live if row["period"] == period and row["evidence_kind"] in _MONTH_EVIDENCE_KINDS
+                    and statement_states.get((str(row.get("account_id")), period), {}).get("state") != "reconciled"]
+            detail = "statement on file, not imported yet; importing it ties the balance roll"
+            next_command = _render_command(["ingest", "statement"], [
+                ("--file", artifact_path(rows, "<the statement PDF>")), ("--institution", institution)])
+        cells.append({"family": "month", "period": period, "state": "acquired", "detail": detail, "next": next_command})
+    for form, cell in form_cells.items():
+        if cell != "acquired":
+            continue
+        state = form_states.get((source_id, form), {})
+        documents, unverified = state.get("document_ids") or [], state.get("unverified") or []
+        if unverified:
+            detail, next_command = ("imported, but its boxes are not verified yet",
+                                    _render_command(["tax", "doc", "verify"], [("--id", unverified[0])]))
+        elif documents:
+            detail = "imported, not yet tied to the books; tie or explain each income box"
+            next_command = _render_command(["tax", "doc", "reconcile"], [("--year", year), ("--doc", documents[0])])
+        else:
+            from .tax_doc_reconcile import import_command
+
+            rows = [row for row in live if row["period"] == str(int(year)) and row["evidence_kind"] in _FORM_EVIDENCE_KINDS]
+            detail = "form on file, not imported yet; import it with its extraction payload"
+            next_command = import_command(year, {"issuer_key": state.get("issuer_key") or "<issuer-key>",
+                                                 "doc_type": form, "on_file": artifact_path(rows, "<the form PDF>")})
+        cells.append({"family": "form", "period": form, "state": "acquired", "detail": detail, "next": next_command})
+    return cells
 
 
 # ---------------------------------------------------------------------------
@@ -454,11 +697,18 @@ def validate_reconcile_detail(
     *,
     tax_year: int | None = None,
     account_type: str | None = None,
+    command_for: Callable[[dict[str, Any]], str] | None = None,
 ) -> dict[str, Any] | None:
     """Recompute the tie-out for a ``reconciled`` claim; reject if it does not tie.
 
     Returns the verdict (``{"method", "tied": True, "computed": {...}}``) for ``reconciled``,
-    or ``None`` for any other state (nothing to validate).
+    or ``None`` for any other state (nothing to validate). ``command_for`` renders the same
+    claim with another detail object; a refusal uses it for its corrected command.
+
+    ``balance_roll`` follows the statement tie-out convention (`statement_totals.tieout`): ``net``
+    is the ledger change (money in positive, money out negative). A bank balance is what the
+    account holds, so ``closing = opening + net``; a credit card balance is the amount owed
+    (positive), so ``closing = opening - net``.
     """
     if state != "reconciled":
         return None
@@ -496,17 +746,71 @@ def validate_reconcile_detail(
             net = _as_cents(detail["credits_cents"], "credits_cents", next_steps=next_steps) - _as_cents(
                 detail["debits_cents"], "debits_cents", next_steps=next_steps
             )
-        kind = str(detail.get("account_type") or account_type or "")
-        if kind in _CREDIT_ACCOUNT_TYPES:
-            tied = closing - opening == -net
-        else:
-            tied = opening + net == closing
-        if not tied:
+        credit = str(detail.get("account_type") or account_type or "") in _CREDIT_ACCOUNT_TYPES
+
+        def rolled(opening_cents: int, net_cents: int) -> int:
+            """The closing balance the convention expects."""
+            return opening_cents - net_cents if credit else opening_cents + net_cents
+
+        expected = rolled(opening, net)
+        if closing != expected:
+            if credit:
+                convention = (
+                    "credit card: opening_cents and closing_cents are the balance owed (positive), net_cents is the "
+                    "ledger change (charges negative, payments and credits positive), so closing = opening - net"
+                )
+                computed = f"opening {opening} - net ({net}) = {expected}"
+                if opening <= 0 and closing <= 0 and (opening or closing):
+                    reading = ((-opening, net, -closing), "with the balances as positive amounts owed")
+                else:
+                    reading = ((opening, -net, closing), "with net_cents's sign flipped (charges negative)")
+            else:
+                convention = (
+                    "bank: opening_cents and closing_cents are the account balance, net_cents is the ledger change "
+                    "(deposits positive, withdrawals negative), so closing = opening + net"
+                )
+                computed = f"opening {opening} + net ({net}) = {expected}"
+                reading = ((opening, -net, closing), "with net_cents's sign flipped (withdrawals negative)")
+            fixed = reading[0]
+            corrected = reading if rolled(fixed[0], fixed[1]) == fixed[2] else None
+            base = {key: value for key, value in detail.items() if key not in ("credits_cents", "debits_cents")}
+            message = (
+                f"Reconcile detail does not tie (balance_roll, {convention}): {computed}, "
+                f"but closing_cents is {closing} (off by {closing - expected})"
+            )
+            steps: list[str] = []
+            if corrected is not None:
+                (fixed_opening, fixed_net, fixed_closing), label = corrected
+                message += f". Read {label}, the same numbers tie"
+                if command_for is not None:
+                    steps.append(
+                        command_for(
+                            {**base, "opening_cents": fixed_opening, "net_cents": fixed_net, "closing_cents": fixed_closing}
+                        )
+                    )
+            elif command_for is not None:
+                balance = "owed" if credit else "balance"
+                steps.append(
+                    command_for(
+                        {
+                            **base,
+                            "opening_cents": f"<{balance} at statement start, cents>",
+                            "net_cents": "<money in minus money out, cents>",
+                            "closing_cents": f"<{balance} at statement end, cents>",
+                        }
+                    )
+                )
             raise ValidationError(
-                "Reconcile detail does not tie (opening + net != closing)",
+                message,
                 error_code="reconcile_tieout_failed",
-                next_steps=next_steps,
-                context={"opening_cents": opening, "net_cents": net, "closing_cents": closing},
+                next_steps=[*steps, *next_steps],
+                context={
+                    "convention": "credit_card" if credit else "bank",
+                    "opening_cents": opening,
+                    "net_cents": net,
+                    "closing_cents": closing,
+                    "expected_closing_cents": expected,
+                },
             )
         return {
             "method": reconcile_method,
@@ -738,7 +1042,9 @@ def mark_source_evidence(
         _require_choice(blocked, BLOCKED_REASONS, "--blocked-reason", "invalid_blocked_reason")
 
     account = _clean(account_id)
-    account_type: str | None = None
+    # A balance roll reads the balances by account type: the account's own, else the source's kind (a card or store
+    # card statement's balances are amounts owed).
+    account_type: str | None = "credit_card" if source["kind"] in _CREDIT_SOURCE_KINDS else None
     if account is not None:
         account_type = str(_get_account(conn, account)["account_type"])
 
@@ -759,9 +1065,38 @@ def mark_source_evidence(
     elif _clean(form) is not None:
         raise ValidationError("--form applies only to tax_form or yearly attestation evidence", error_code="form_not_applicable")
 
+    stored_method = method if method in RECONCILE_METHODS else None
+
+    def mark_command(detail_json: str | None, statement_text: str | None) -> str:
+        return _render_command(
+            ["tax", "sources", "mark"],
+            [
+                ("--year", source_year),
+                ("--source", source_id),
+                ("--account", account),
+                ("--kind", evidence_kind),
+                ("--period", period_text),
+                ("--state", state),
+                ("--artifact-sha256", _clean(artifact_sha256)),
+                ("--artifact-relpath", _clean(artifact_relpath)),
+                ("--reconcile-method", stored_method),
+                ("--detail-json", detail_json),
+                ("--blocked-reason", blocked),
+                ("--statement", statement_text),
+                ("--form", _clean(detail_norm.get("form"))),
+                ("--commit", True),
+                ("--reason", _clean(reason) or "<reason>"),
+            ],
+        )
+
     verdict: dict[str, Any] = {}
     tieout = validate_reconcile_detail(
-        state, method, detail_norm, tax_year=source_year, account_type=account_type
+        state,
+        method,
+        detail_norm,
+        tax_year=source_year,
+        account_type=account_type,
+        command_for=lambda fixed: mark_command(json.dumps(fixed, sort_keys=True, ensure_ascii=False), None),
     )
     if tieout is not None:
         verdict["tieout"] = tieout
@@ -773,7 +1108,6 @@ def mark_source_evidence(
         verdict["attestation"] = {"kind": attestation_kind, "statement_recorded": True}
     warnings = resolve_artifact_sha256(conn, artifact_sha256)
 
-    stored_method = method if method in RECONCILE_METHODS else None
     new_row: dict[str, Any] = {
         "source_id": source_id,
         "account_id": account,
@@ -826,26 +1160,7 @@ def mark_source_evidence(
             }
         ],
     )
-    next_command = _render_command(
-        ["tax", "sources", "mark"],
-        [
-            ("--year", source_year),
-            ("--source", source_id),
-            ("--account", account),
-            ("--kind", evidence_kind),
-            ("--period", period_text),
-            ("--state", state),
-            ("--artifact-sha256", new_row["artifact_sha256"]),
-            ("--artifact-relpath", new_row["artifact_relpath"]),
-            ("--reconcile-method", stored_method),
-            ("--detail-json", new_row["detail_json"]),
-            ("--blocked-reason", blocked),
-            ("--statement", new_row["attestation_text"]),
-            ("--form", new_form),
-            ("--commit", True),
-            ("--reason", _clean(reason) or "<reason>"),
-        ],
-    )
+    next_command = mark_command(new_row["detail_json"], new_row["attestation_text"])
     extra: dict[str, Any] = {
         "source_id": source_id,
         "evidence": {**new_row, "tax_year": source_year},
@@ -948,7 +1263,6 @@ def handle_sources_add(args: Any, conn: sqlite3.Connection) -> dict[str, Any]:
 
     year = _resolve_year(raw_year)
     kind = _require_choice(getattr(args, "kind", None), SOURCE_KINDS, "--kind", "invalid_source_kind")
-    role = _require_choice(getattr(args, "role", None) or "unknown", SOURCE_ROLES, "--role", "invalid_source_role")
     status = _require_choice(
         getattr(args, "status", None) or "active", SOURCE_STATUSES, "--status", "invalid_source_status"
     )
@@ -966,6 +1280,9 @@ def handle_sources_add(args: Any, conn: sqlite3.Connection) -> dict[str, Any]:
     if opened_on and closed_on and closed_on < opened_on:
         raise ValidationError("--closed-on is before --opened-on", error_code="invalid_date")
     expected = parse_expect(getattr(args, "expect", None))
+    # Without --role, a source that sends a 1099-NEC is a client paying for the user's work: business.
+    default_role = "business" if "1099-NEC" in (expected.get("forms") or []) else "unknown"
+    role = _require_choice(getattr(args, "role", None) or default_role, SOURCE_ROLES, "--role", "invalid_source_role")
     profile_label = _clean(getattr(args, "profile_label", None)) or ""
 
     existing = conn.execute(
@@ -973,10 +1290,25 @@ def handle_sources_add(args: Any, conn: sqlite3.Connection) -> dict[str, Any]:
         (year, institution, profile_label),
     ).fetchone()
     if existing is not None:
+        reason = _clean(getattr(args, "reason", None))
+        update = update_source_command(year, existing["id"], opened_on=opened_on, closed_on=closed_on, reason=reason)
+        label = "<label for this account, e.g. savings 1234>"
+        add_another = _render_command(
+            ["tax", "sources", "add"],
+            [
+                ("--year", year),
+                *[(flag, label if flag == "--profile-label" else value) for flag, value in options[1:]],
+                ("--reason", reason),
+                ("--dry-run", dry_run),
+            ],
+        )
         raise ConflictError(
-            f"tax source already exists for {institution!r} ({profile_label or 'no profile label'}) in {year}",
+            f"tax source already exists for {institution!r} ({profile_label or 'no profile label'}) in {year} "
+            f"as {existing['id']}. If this is another account at {institution}, add it under its own "
+            f"--profile-label (first Next). If it is that same account, `tax sources update` changes its "
+            "open/close dates (second Next).",
             error_code="source_exists",
-            next_steps=[f"finance_cli tax sources list --year {year}"],
+            next_steps=[add_another, update, f"finance_cli tax sources list --year {year}"],
             context={"source_id": existing["id"]},
         )
 
@@ -1039,10 +1371,22 @@ def handle_sources_list(args: Any, conn: sqlite3.Connection) -> dict[str, Any]:
             "SELECT * FROM tax_sources WHERE tax_year = ? ORDER BY institution_name, profile_label", (year,)
         ).fetchall()
     sources = [_source_summary(conn, row) for row in rows]
+    next_command = None if sources else add_source_command(year if year is not None else int(default_prep_year()))
+    lines = [f"{len(sources)} tax source(s)" + (f" for {year}" if year is not None else "")]
+    for source in sources:
+        label = f" [{source['profile_label']}]" if source["profile_label"] else ""
+        forms = source["expected"].get("forms") or []
+        lines.append(
+            f"- {source['tax_year']} {source['institution']}{label} ({source['kind']}, {source['role']}, {source['status']})"
+            + (f"; expects {', '.join(forms)}" if forms else "")
+            + f"; id {source['id']}"
+        )
+    if next_command:
+        lines.append(f"Next: record each bank, card, wallet and other institution: {next_command}")
     return {
-        "data": {"year": year, "sources": sources},
+        "data": {"year": year, "sources": sources, "next": next_command},
         "summary": {"sources": len(sources)},
-        "cli_report": f"{len(sources)} tax source(s)" + (f" for {year}" if year is not None else ""),
+        "cli_report": "\n".join(lines),
     }
 
 
@@ -1148,6 +1492,213 @@ def handle_sources_mark(args: Any, conn: sqlite3.Connection) -> dict[str, Any]:
         f"state={evidence['state']} for {source_id}"
     )
     return _handler_result(result, report)
+
+
+def _cell_lines(cells: list[dict[str, Any]], indent: str) -> list[str]:
+    """One line per run of consecutive cells cleared by the same step, then that step."""
+    groups: list[tuple[list[str], dict[str, Any]]] = []
+    for cell in cells:
+        if groups and groups[-1][1]["next"] == cell["next"]:
+            groups[-1][0].append(cell["period"])
+        else:
+            groups.append(([cell["period"]], cell))
+    lines: list[str] = []
+    for periods, cell in groups:
+        lines.append(f"{indent}{', '.join(periods)}: {cell['state']} ({cell['detail']})")
+        lines.append(f"{indent}  Next: {cell['next']}")
+    return lines
+
+
+def _source_label(row: Any) -> str:
+    label = f" [{row['profile_label']}]" if row["profile_label"] else ""
+    return f"{row['institution_name']}{label} ({row['id']})"
+
+
+def _source_unknown_cells(conn: sqlite3.Connection, row: Any, year: int) -> list[dict[str, Any]]:
+    month_cells, form_cells = source_matrix(conn, row, year)
+    ledger_rows = _ledger_rows(conn, _linked_account_ids(conn, str(_get(row, "id"))), list(month_cells), year)
+    return unknown_cells(year, row, month_cells, form_cells, ledger_rows)
+
+
+def _evidence_outside_dates(conn: sqlite3.Connection, row: Any, year: int) -> list[dict[str, Any]]:
+    """Live statement-month evidence for months the source's open/close dates exclude.
+
+    Evidence is append-only, so the rows stay; the matrix just no longer expects (or counts) their months.
+    """
+    months_dated, _ = expected_periods_for_source(row, year)
+    months_all, _ = expected_periods_for_source({**dict(row), "opened_on": None, "closed_on": None}, year)
+    excluded = set(months_all) - set(months_dated)
+    return [
+        {
+            "evidence_id": evidence["id"],
+            "period": evidence["period"],
+            "evidence_kind": evidence["evidence_kind"],
+            "state": evidence["state"],
+            "account_id": evidence["account_id"],
+        }
+        for evidence in _live_evidence(conn, str(_get(row, "id")))
+        if evidence["evidence_kind"] in _MONTH_EVIDENCE_KINDS and evidence["period"] in excluded
+    ]
+
+
+def _outside_lines(outside: list[dict[str, Any]], *, would: bool) -> list[str]:
+    if not outside:
+        return []
+    verb = "would no longer count" if would else "no longer counts"
+    lines = [
+        f"{len(outside)} evidence row(s) fall outside the source's dates: those months are not expected, so this "
+        f"evidence {verb} toward the source. The rows are kept (nothing is deleted); widen the dates to count them again:"
+    ]
+    lines.extend(
+        f"  {item['period']}: {item['evidence_kind']} {item['state']}"
+        + (f" for account {item['account_id']}" if item["account_id"] else "")
+        + f" ({item['evidence_id']})"
+        for item in outside
+    )
+    return lines
+
+
+def handle_sources_update(args: Any, conn: sqlite3.Connection) -> dict[str, Any]:
+    """Record a source's open/close dates. Previews by default; ``--commit`` (+ ``--reason``) writes.
+
+    Months outside the dates are not expected, so their ``unknown`` cells clear.
+    """
+    commit = bool(getattr(args, "commit", False))
+    source_id = _clean(getattr(args, "source", None))
+    if source_id is None:
+        if commit:
+            raise ValidationError(
+                "--source is required", error_code="source_required", next_steps=["finance_cli tax sources list"]
+            )
+        data = _preview_envelope(
+            "tax.sources.update",
+            next_command="finance_cli tax sources update --commit",
+            extra={"missing_arguments": ["source"]},
+        )
+        return _handler_result(data, "tax sources update: --source is required; nothing written")
+
+    source = get_source(conn, source_id)
+    year = int(source["tax_year"])
+    raw_year = getattr(args, "year", None)
+    if raw_year is not None and _resolve_year(raw_year) != year:
+        raise ValidationError(
+            f"source {source_id} belongs to tax year {year}, not {raw_year}",
+            error_code="source_year_mismatch",
+            next_steps=[f"finance_cli tax sources list --year {year}"],
+        )
+    opened_on = _valid_date(getattr(args, "opened_on", None), "--opened-on")
+    closed_on = _valid_date(getattr(args, "closed_on", None), "--closed-on")
+    reason = _clean(getattr(args, "reason", None))
+    label = _source_label(source)
+    before = _source_unknown_cells(conn, source, year)
+
+    if opened_on is None and closed_on is None:
+        flags = [flag for flag in ("opened_on", "closed_on") if any(flag in cell["dates"] for cell in before)]
+        dated = update_source_command(
+            year, source_id, **{flag: _DATE_PLACEHOLDER for flag in flags or ("opened_on", "closed_on")}
+        )
+        if commit:
+            raise ValidationError(
+                "pass --opened-on and/or --closed-on to change the source's dates",
+                error_code="dates_required",
+                next_steps=[dated],
+            )
+        data = _preview_envelope(
+            "tax.sources.update",
+            next_command=dated,
+            selector={"source_id": source_id},
+            extra={
+                "source_id": source_id,
+                "opened_on": source["opened_on"],
+                "closed_on": source["closed_on"],
+                "unknown_cells": before,
+                "missing_arguments": ["opened_on", "closed_on"],
+            },
+        )
+        lines = [
+            f"tax sources update: {label} TY{year} opened on {source['opened_on'] or 'not recorded'}, "
+            f"closed on {source['closed_on'] or 'not recorded'}; {len(before)} unknown cell(s). Nothing written.",
+            *_cell_lines(before, "  "),
+            f"Next: {dated}",
+        ]
+        return _handler_result(data, "\n".join(lines))
+
+    new_opened = opened_on if opened_on is not None else source["opened_on"]
+    new_closed = closed_on if closed_on is not None else source["closed_on"]
+    if new_opened and new_closed and new_closed < new_opened:
+        raise ValidationError(
+            f"closed-on {new_closed} is before opened-on {new_opened}",
+            error_code="invalid_date",
+            context={"opened_on": new_opened, "closed_on": new_closed},
+        )
+    changes = {
+        key: value
+        for key, value in (("opened_on", opened_on), ("closed_on", closed_on))
+        if value is not None and value != source[key]
+    }
+    updated = {**dict(source), "opened_on": new_opened, "closed_on": new_closed}
+    after = _source_unknown_cells(conn, updated, year)
+    outside = _evidence_outside_dates(conn, updated, year)
+    rows = (
+        [{"table_name": "tax_sources", "row_pk": source_id, "old": {key: source[key] for key in changes}, "new": changes}]
+        if changes
+        else []
+    )
+    plan = LedgerPlan(op="tax.sources.update", selector={"source_id": source_id}, reason=reason, rows=rows)
+    commit_command = update_source_command(year, source_id, opened_on=opened_on, closed_on=closed_on, reason=reason)
+    extra = {
+        "source_id": source_id,
+        "opened_on": new_opened,
+        "closed_on": new_closed,
+        "unknown_cells_before": len(before),
+        "unknown_cells": after,
+        "evidence_outside_dates": outside,
+    }
+    change_text = ", ".join(f"{key.replace('_', ' ')} {value}" for key, value in changes.items()) or "no date change"
+    effect = f"unknown cells {len(before)} -> {len(after)}"
+    status_command = _status_command(year)
+    if not commit:
+        next_command = commit_command if rows else status_command
+        data = canonical_mutation_envelope(
+            dry_run=True,
+            would_change=len(rows),
+            plan_hash=plan.hash,
+            batch_id=None,
+            backup_path=None,
+            next_command=next_command,
+            extra=extra,
+        )
+        lines = [
+            f"tax sources update: would record {change_text} on {label}; {effect}. Nothing written.",
+            *_outside_lines(outside, would=True),
+            *_cell_lines(after, "  "),
+            f"Next: {next_command}",
+        ]
+        return _handler_result(data, "\n".join(lines))
+
+    if reason is None:
+        raise ValidationError("--reason is required with --commit", error_code="reason_required", next_steps=[commit_command])
+    if rows:
+        conn.execute(
+            "UPDATE tax_sources SET opened_on = ?, closed_on = ? WHERE id = ?", (new_opened, new_closed, source_id)
+        )
+        conn.commit()
+    data = canonical_mutation_envelope(
+        dry_run=False,
+        would_change=len(rows),
+        plan_hash=plan.hash,
+        batch_id=None,
+        backup_path=None,
+        next_command=status_command,
+        extra=extra,
+    )
+    lines = [
+        f"tax sources update: {'recorded ' + change_text if rows else 'no change'} on {label}; {effect}.",
+        *_outside_lines(outside, would=False),
+        *_cell_lines(after, "  "),
+        f"Next: {status_command}",
+    ]
+    return _handler_result(data, "\n".join(lines))
 
 
 def _context_header(conn: sqlite3.Connection, year: int) -> dict[str, Any]:
@@ -1539,17 +2090,36 @@ def handle_sources_status(args: Any, conn: sqlite3.Connection) -> dict[str, Any]
     blocked_sources = 0
     cells_unknown = 0
     artifacts_table = _table_exists(conn, "agent_artifacts")
+    report_lines: list[str] = []
+    from .statement_totals import statement_month_states
+    from .tax_doc_reconcile import source_form_states
+
+    form_states = source_form_states(conn, year) if source_rows else {}
+    statement_states = statement_month_states(conn, year) if source_rows else {}
     for row in source_rows:
         live = _live_evidence(conn, row["id"])
         linked = _linked_account_ids(conn, row["id"])
-        month_cells, form_cells = source_matrix(conn, row, year, live_rows=live, linked_accounts=linked)
+        month_cells, form_cells = source_matrix(
+            conn, row, year, live_rows=live, linked_accounts=linked, form_states=form_states,
+            statement_states=statement_states,
+        )
         rollup = compute_source_rollup(row, month_cells, form_cells)
         counts[rollup] += 1
+        ledger_rows = _ledger_rows(conn, linked, list(month_cells), year)
+        unknown = unknown_cells(year, row, month_cells, form_cells, ledger_rows)
+        accounts = sorted(set(linked) | {str(item["account_id"]) for item in live if item.get("account_id") is not None})
+        acquired = acquired_cells(year, row, month_cells, form_cells, live, form_states, accounts, statement_states)
+        cells_unknown += len(unknown)
         all_cells = [*month_cells.values(), *form_cells.values()]
-        if rollup != "not_applicable":
-            cells_unknown += sum(1 for cell in all_cells if cell == "unknown")
-            if any(cell.startswith("blocked") for cell in all_cells):
-                blocked_sources += 1
+        if rollup != "not_applicable" and any(cell.startswith("blocked") for cell in all_cells):
+            blocked_sources += 1
+        report_lines.append(
+            f"- {_source_label(row)}: {row['kind']}, {row['role']}, {rollup}"
+            + (f"; {len(unknown)} unknown cell(s)" if unknown else "")
+            + (f"; {len(acquired)} acquired cell(s) not yet reconciled" if acquired else "")
+        )
+        report_lines.extend(_cell_lines(unknown, "    "))
+        report_lines.extend(_cell_lines(acquired, "    "))
         for evidence in live:
             sha = _clean(evidence.get("artifact_sha256"))
             if sha is None:
@@ -1571,8 +2141,10 @@ def handle_sources_status(args: Any, conn: sqlite3.Connection) -> dict[str, Any]
                 "access_mode": row["access_mode"],
                 "rollup": rollup,
                 "matrix": month_cells,
-                "ledger_rows": _ledger_rows(conn, linked, list(month_cells), year),
+                "ledger_rows": ledger_rows,
                 "expected_forms": form_cells,
+                "unknown_cells": unknown,
+                "acquired_cells": acquired,
             }
         )
 
@@ -1598,10 +2170,13 @@ def handle_sources_status(args: Any, conn: sqlite3.Connection) -> dict[str, Any]
         "unresolved_artifacts": unresolved,
         "summary": summary,
     }
-    report = (
-        f"TY{year} sources: {summary['sources']} "
-        f"(verified {summary['complete_verified']}, attested {summary['complete_with_attestations']}, "
-        f"incomplete {summary['incomplete']}); unknown cells {cells_unknown}; open candidates {len(candidates)}"
+    report = "\n".join(
+        [
+            f"TY{year} sources: {summary['sources']} "
+            f"(verified {summary['complete_verified']}, attested {summary['complete_with_attestations']}, "
+            f"incomplete {summary['incomplete']}); unknown cells {cells_unknown}; open candidates {len(candidates)}",
+            *report_lines,
+        ]
     )
     return {"data": data, "summary": summary, "cli_report": report}
 

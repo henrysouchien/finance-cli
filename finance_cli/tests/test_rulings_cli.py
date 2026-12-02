@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 from pathlib import Path
 
 from finance_cli.__main__ import main
@@ -128,6 +129,51 @@ def test_apply_reports_in_words_for_cli_and_commit_counts_what_it_changed(tmp_pa
 
     assert main(["rulings", "propose"]) == 1
     assert "--from-uncategorized" in capsys.readouterr().out
+
+
+def test_add_and_list_read_as_text_and_name_the_next_step_by_source(tmp_path, monkeypatch, capsys):
+    _setup(tmp_path, monkeypatch)
+    user = ["rulings", "add", "--label", "Phone", "--description-contains", "phone", "--use-type", "Business",
+            "--business-pct", "100", "--source", "user", "--year", "2025", "--evidence",
+            '{"quote": "phone is business", "origin": "cli user", "captured_at": "2025-03-02T10:00:00Z"}']
+    quoted = [arg.replace("phone is business", "<user quote>") for arg in user]
+    assert main(quoted) == 1
+    assert "--evidence quote '<user quote>' is the placeholder" in capsys.readouterr().out
+    assert main([*user, "--format", "cli"]) == 0
+    text = capsys.readouterr().out
+    assert "[PREVIEW] Would add ruling" in text and "as active" in text and not text.lstrip().startswith("{")
+    assert "finance_cli rulings preview --year 2025" in text and "rulings confirm" not in text
+    save = _run_cli(user, capsys)["data"]["next"]
+    assert save.startswith("finance_cli rulings add ") and "--expect-plan sha256:" in save
+    assert main(shlex.split(save)[1:]) == 1
+    assert "replace it with your own words" in capsys.readouterr().out
+    argv = [token.replace("<why>", "user rule") for token in shlex.split(save)[1:]]
+    assert main([*argv, "--format", "cli"]) == 0
+    text = capsys.readouterr().out
+    assert "Saved ruling" in text and "rulings apply --year 2025" in text and "Undo: " in text
+
+    assert main(["rulings", "add", "--label", "Cloud", "--description-contains", "cloud", "--use-type", "Business",
+                 "--source", "agent", "--commit", "--reason", "agent proposal", "--format", "cli"]) == 0
+    text = capsys.readouterr().out
+    assert "as proposed" in text and "finance_cli rulings confirm " in text
+
+    assert main(["rulings", "list", "--format", "cli"]) == 0
+    text = capsys.readouterr().out
+    assert "2 ruling(s):" in text and "[active, added by the user]  Phone" in text
+    assert "[proposed, proposed by the agent, not confirmed]  Cloud" in text
+    assert "finance_cli rulings confirm --all-proposed" in text
+
+
+def test_confirm_preview_shows_each_matcher_pattern_and_fields(tmp_path, monkeypatch, capsys):
+    _setup(tmp_path, monkeypatch)
+    assert main(["rulings", "add", "--label", "Income matcher 1", "--description-regex", "BRIGHTWATER EVENTS LLC ACH PMT",
+                 "--match-spec", '{"amount_sign": "credit"}', "--category", "Income: Business", "--use-type", "Business",
+                 "--business-pct", "100", "--source", "agent", "--commit", "--reason", "income matcher from intake"]) == 0
+    capsys.readouterr()
+    assert main(["rulings", "confirm", "--all-proposed", "--format", "cli"]) == 0
+    text = capsys.readouterr().out
+    assert ("  Income matcher 1: Count deposits whose description matches the pattern \u201cBRIGHTWATER EVENTS LLC ACH PMT\u201d "
+            "as 100% business; category Income: Business") in text
 
 
 def test_confirm_all_proposed(tmp_path, monkeypatch, capsys):
@@ -523,3 +569,80 @@ def test_explain_reviewed_user_override(tmp_path, monkeypatch, capsys):
     assert explained["data"]["winning_ruling_id"] is None
     assert explained["data"]["reviewed_user_override"] is True
     assert explained["data"]["matches"]
+
+
+def test_exact_business_amount_splits_one_payment_to_the_cent(tmp_path, monkeypatch, capsys):
+    db_path = _setup(tmp_path, monkeypatch)
+    _txn(db_path, "chk1187", "CHECK 1187 D PRZYBYLA CPA", amount=-65000, date="2025-07-10")
+    evidence = '{"quote": "$400 of the $650 was the business schedules", "origin": "chat", "captured_at": "2026-12-01T21:44:00Z"}'
+    base = ["rulings", "add", "--label", "CPA check: $400 business", "--match-scope", "txn_ids", "--txn-ids", "chk1187",
+            "--business-category", "Utilities", "--use-type", "Business", "--source", "user", "--evidence", evidence]
+    # Bounds: one transaction, within its amount, and never with a percentage.
+    for extra, code in ((["--business-amount-cents", "65000"], "business_amount_out_of_range"),
+                        (["--business-amount-cents", "40000", "--business-pct", "60"], "business_share_conflict")):
+        assert main([*base, *extra, "--commit", "--reason", "user split"]) == 1
+        assert code in capsys.readouterr().out
+    assert main(["rulings", "add", "--label", "vendor amount", "--description-contains", "CPA",
+                 "--business-amount-cents", "40000", "--source", "user", "--evidence", evidence]) == 1
+    assert "business_amount_needs_one_transaction" in capsys.readouterr().out
+
+    assert main([*base, "--business-amount-cents", "40000", "--format", "cli"]) == 0
+    assert "Count $400.00 of the 1 selected transaction as business, the rest personal" in capsys.readouterr().out
+    _run_cli([*base, "--business-amount-cents", "40000", "--commit", "--reason", "user split"], capsys)
+    preview = _run_cli(["rulings", "apply", "--year", "2025"], capsys)["data"]
+    _run_cli(["rulings", "apply", "--year", "2025", "--commit", "--reason", "apply",
+              "--expect-plan", preview["plan_hash"]], capsys)
+    with connect(db_path) as conn:
+        halves = sorted((r["use_type"], r["amount_cents"]) for r in conn.execute(
+            "SELECT use_type, amount_cents FROM transactions WHERE parent_transaction_id = 'chk1187' AND is_active = 1"))
+        assert "business_cents" in {r["name"] for r in conn.execute("PRAGMA table_info(rulings)")}
+    assert halves == [("Business", -40000), ("Personal", -25000)]
+
+
+def test_a_rows_later_recategorization_wins_and_the_rule_says_so(tmp_path, monkeypatch, capsys):
+    db_path = _setup(tmp_path, monkeypatch)
+    _txn(db_path, "laptop", "CIRCUIT HARBOR LAPTOP", amount=-190000, date="2025-07-12")
+    evidence = '{"quote": "90% work", "origin": "chat", "captured_at": "2026-12-01T21:44:00Z"}'
+    _run_cli(["rulings", "add", "--label", "Laptop 90% work", "--match-scope", "txn_ids", "--txn-ids", "laptop",
+              "--business-category", "Utilities", "--use-type", "Business", "--business-pct", "90",
+              "--source", "user", "--evidence", evidence, "--commit", "--reason", "user rule"], capsys)
+    preview = _run_cli(["rulings", "apply", "--year", "2025"], capsys)["data"]
+    _run_cli(["rulings", "apply", "--year", "2025", "--commit", "--reason", "apply",
+              "--expect-plan", preview["plan_hash"]], capsys)
+    with connect(db_path) as conn:
+        child = conn.execute("SELECT id FROM transactions WHERE parent_transaction_id = 'laptop' AND use_type = 'Business'").fetchone()["id"]
+    assert main(["txn", "categorize", child, "--category", "Other", "--use-type", "Business", "--reason", "equipment"]) == 0
+    capsys.readouterr()
+    assert main(["rulings", "preview", "--year", "2025", "--format", "cli"]) == 0
+    text = capsys.readouterr().out
+    assert f"recategorized by the user: {child} is Other, not the rule's Utilities" in text
+    with connect(db_path) as conn:
+        assert conn.execute("SELECT c.name FROM transactions t JOIN categories c ON c.id = t.category_id WHERE t.id = ?",
+                            (child,)).fetchone()[0] == "Other"
+    assert main(["rulings", "list", "--format", "cli"]) == 0
+    assert "the user's category stands and the rules do not change it back" in capsys.readouterr().out
+
+
+def test_preview_names_split_targets_confirmer_and_rows_left_for_another_year(tmp_path, monkeypatch, capsys):
+    import re
+
+    _setup(tmp_path, monkeypatch)
+    db_path = tmp_path / "finance.db"
+    _txn(db_path, "p25", "Phone Co", amount=-10000, date="2025-03-01")
+    _txn(db_path, "p26", "Phone Co", amount=-10000, date="2026-01-05")
+    added = _run_cli(["rulings", "add", "--label", "Phone 60%", "--description-contains", "phone",
+                      "--business-category", "Utilities", "--business-pct", "60", "--source", "agent",
+                      "--commit", "--reason", "agent proposal"], capsys)["data"]
+    preview = _run_cli(["rulings", "confirm", added["ruling_id"]], capsys)["data"]
+    _run_cli(["rulings", "confirm", added["ruling_id"], "--commit", "--reason", "user confirms these rulings",
+              "--expect-plan", preview["plan_hash"]], capsys)
+
+    assert main(["rulings", "list", "--format", "cli"]) == 0
+    assert re.search(r"\[active, proposed by the agent, confirmed by the user \d{4}-\d{2}-\d{2}\]  Phone 60%",
+                     capsys.readouterr().out)
+
+    assert main(["rulings", "preview", "--year", "2025", "--format", "cli"]) == 0
+    text = capsys.readouterr().out
+    assert "category none, use none -> split -60.00 business (Utilities) / -40.00 personal (uncategorized)" in text
+    assert ("Not changed by this 2025 apply: 1 transaction(s) dated 2026 the active rules match; an apply changes "
+            "only its own year's rows. Preview theirs: finance_cli rulings apply --year 2026") in text

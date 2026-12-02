@@ -99,6 +99,7 @@ CANONICAL_CATEGORIES: frozenset[str] = frozenset(
         "Income: Salary",
         "Income: Business",
         "Income: Other",
+        "Income: Interest",
         "Cost of Goods Sold",
         "Childcare",
     }
@@ -114,7 +115,7 @@ _CATEGORY_HIERARCHY: dict[str, list[str]] = {
     "Professional": ["Professional Fees", "Software & Subscriptions", "Advertising", "Contract Labor"],
     "Health": ["Health & Wellness"],
     "Other": ["Personal Expense"],
-    "Income": ["Income: Salary", "Income: Business", "Income: Other", "Cost of Goods Sold"],
+    "Income": ["Income: Salary", "Income: Business", "Income: Other", "Income: Interest", "Cost of Goods Sold"],
 }
 
 

@@ -465,7 +465,8 @@ class TestStatusTools:
         assert "summary" in result
 
     def test_setup_check_uses_user_scoped_rules_path(self, db_path, tmp_path, monkeypatch):
-        from finance_cli.commands import ingest, setup_cmd
+        from finance_cli.category_seed import seed_canonical_categories
+        from finance_cli.commands import ingest
         from finance_cli.mcp_server import setup_check
         from finance_cli.plaid_client import PlaidConfigStatus
 
@@ -496,7 +497,7 @@ class TestStatusTools:
         )
 
         with connect(db_path) as conn:
-            setup_cmd._seed_canonical_categories(conn, dry_run=False)
+            seed_canonical_categories(conn, dry_run=False)
             conn.commit()
 
         token = set_user_context(UserContext.from_paths(db_path=db_path, rules_path=rules_path))

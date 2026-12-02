@@ -141,7 +141,7 @@ def test_hook_uses_tax_review_open_items_when_conn_given(monkeypatch: pytest.Mon
     conn = sqlite3.connect(":memory:")
     events = run_post_turn_question_hook(user_text="Did you file it?", assistant_text="", conn=conn)
     assert len(events) == 1
-    from finance_cli.advisory.tax_tables import default_prep_year
+    from finance_cli.commands.common import default_prep_year
 
     # Questions a turn leaves open belong to the return being prepared: the last completed year.
     assert calls[0]["conn"] is conn and calls[0]["source"] == "orchestrator" and calls[0]["year"] == default_prep_year()

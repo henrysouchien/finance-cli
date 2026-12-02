@@ -10,9 +10,11 @@ with ``not_implemented`` until their owning phase implements them.
 
 from __future__ import annotations
 
+import argparse
 import functools
 import hashlib
 import json
+import shlex
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -23,7 +25,8 @@ from .. import tax_adjustments
 from .. import tax_prior_year
 from .. import tax_readiness
 from .. import tax_bridge
-from ..advisory.tax_tables import UnsupportedTaxYear, default_prep_year, default_year, load_year
+from ..advisory.tax_tables import UnsupportedTaxYear, default_year, load_year
+from .common import default_prep_year, last_completed_year
 from ..exceptions import ValidationError
 from ..ledger_guard import LedgerPlan, canonical_mutation_envelope, commit_plan, record_batch, resolve_backup
 
@@ -133,14 +136,21 @@ def _year_or_default(args) -> int:
     return default_prep_year() if year is None else year
 
 
-def prep_gated(handler: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
-    """Wrap ``handler`` so ``require_prep_mode`` runs before any computation or write."""
+# Gated leaves whose ``--year`` is not the year being prepared, with how to derive that year. The
+# prior return's ``--year`` is its own year; importing it is part of preparing the next year.
+_PREPARED_YEAR: dict[str, Callable[[Any], int]] = {"tax.prior-year.import": tax_prior_year.prepared_year}
+
+
+def prep_gated(
+    handler: Callable[..., dict[str, Any]], *, prepared_year: Callable[[Any], int] = _year_or_default
+) -> Callable[..., dict[str, Any]]:
+    """Wrap ``handler`` so ``require_prep_mode`` for the year being prepared runs before any computation or write."""
     if getattr(handler, "_prep_gated", False):
         return handler
 
     @functools.wraps(handler)
     def gated(args, conn, *extra, **kwargs) -> dict[str, Any]:
-        tax_profile.require_prep_mode(conn, _year_or_default(args))
+        tax_profile.require_prep_mode(conn, prepared_year(args))
         return handler(args, conn, *extra, **kwargs)
 
     gated._prep_gated = True  # type: ignore[attr-defined]
@@ -156,7 +166,7 @@ def gated_leaf_handler(command_name: str) -> Callable[..., dict[str, Any]]:
     if command_name == "tax.adjustments.approve":
         return prep_gated(tax_adjustments.handle_adjustments_approve)
     if command_name == "tax.prior-year.import":
-        return prep_gated(tax_prior_year.handle_prior_year_import)
+        return prep_gated(tax_prior_year.handle_prior_year_import, prepared_year=_PREPARED_YEAR[command_name])
     return prep_gated(_make_mutating_handler(command_name))
 
 
@@ -174,7 +184,7 @@ def _apply_prep_gate(parser) -> None:
             command_name = child.get_default("command_name")
             handler = child.get_default("func")
             if command_name in GATED_TAX_LEAVES and handler is not None:
-                child.set_defaults(func=prep_gated(handler))
+                child.set_defaults(func=prep_gated(handler, prepared_year=_PREPARED_YEAR.get(command_name, _year_or_default)))
             _apply_prep_gate(child)
 
 
@@ -266,13 +276,13 @@ def handle_prep_enable(args, conn) -> dict[str, Any]:
         raise _prep_enable_error(
             f"--ack-version must be {tax_profile.ACK_VERSION_V1!r}; got {ack_version!r}",
             error_code="invalid_ack_version",
-            next_command=f"{next_command} --reason <reason>",
+            next_command=next_command,
         )
     if not str(reason or "").strip():
         raise _prep_enable_error(
             "--reason is required with --commit",
             error_code="missing_reason",
-            next_command=f"{next_command} --reason <reason>",
+            next_command=next_command,
         )
 
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -335,20 +345,89 @@ def handle_prep_enable(args, conn) -> dict[str, Any]:
 
 
 def handle_prep_status(args, conn) -> dict[str, Any]:
+    from .. import tax_closeout, tax_review
+
     year = _year_or_default(args)
     mode_fact = tax_profile.get_fact(conn, year, tax_profile.PREP_MODE_FACT_KEY)
     ack_fact = tax_profile.get_fact(conn, year, tax_profile.PREP_ACK_FACT_KEY)
     enabled = tax_profile.prep_mode_enabled(conn, year)
+    closeout = tax_closeout.closeout_state(conn, year)
+    closed_out = closeout is not None and closeout["status"] == "final"
+    head = f"tax prep status TY{year}: prep mode is {'on' if enabled else 'off'}"
+    items_listed = False  # each listed checklist item prints its own Next line
+    if not enabled:
+        next_command: str | None = tax_profile.prep_enable_command(year)
+        state = f"{head}."
+    elif closed_out:
+        finalized = f"{head}; TY{year} is closed out (closeout version {closeout['version']} finalized {closeout['finalized_at']})"
+        deferred = closeout["deferred_items"]
+        # A final version is immutable: lines closed (or opened) since are recorded by finalizing a new version.
+        since = tax_closeout.changes_since_final(conn, year)
+        closed_since = since["closed_since"]
+        changed = since["changed"]
+        # The live checklist owns each line's wording and Next command; the final version records which lines were
+        # open. Unchanged, the lines open now are exactly the frozen open lines, so they are shown as they read now.
+        still_open = since["open_now"]
+        record = f"record it as a new final closeout version (the checklist changed since closeout v{since['version']})" if changed else ""
+        if still_open:
+            # The year is closed but these are still open; each names its own step.
+            next_command = next((item["next_command"] for item in still_open if item.get("next_command")), None)
+            items_listed = True
+            lines = [
+                f"{finalized}, with {len(still_open)} open/failed checklist item(s) "
+                + ("as the checklist reads now:" if changed else "that the final version recorded open (each with its current next step):"),
+                *(tax_closeout.checklist_item_line(item) for item in still_open),
+            ]
+        elif changed:
+            # Every frozen open line now reads resolved, but only a new final version records that.
+            lines = [f"{finalized}. Every checklist item now reads resolved, but the final version does not record it yet: {record}."]
+        else:
+            # The year is done; the next return is the last completed year's, once that is a later year.
+            prep_year = last_completed_year()
+            next_command = f"finance_cli tax prep status --year {prep_year}" if prep_year > year else None
+            lines = [
+                f"{finalized}. Every checklist item is resolved"
+                + (" except the items left for after filing below." if deferred else f"; nothing is left to do for TY{year}.")
+            ]
+        if closed_since:
+            lines += [
+                f"Closed after closeout v{since['version']} (not yet in a final version):",
+                *(tax_closeout.checklist_item_line(item) for item in closed_since),
+            ]
+        if changed:
+            # Recording the changed checklist is the step; the still-open lines keep their own Next lines.
+            if still_open:
+                lines.append(f"Then {record}.")
+            next_command, items_listed = since["finalize_command"], False
+        if deferred:
+            # Deferred review items carry their recorded follow-ups, not a command.
+            lines += [
+                "Left for after filing (recorded in the final closeout):",
+                *(tax_closeout.checklist_item_line(item) for item in deferred),
+            ]
+        state = "\n".join(lines)
+    elif closeout is not None:
+        next_command = f"finance_cli tax closeout checklist --year {year}"
+        state = f"{head}; closeout version {closeout['version']} is a draft, not yet finalized."
+    else:
+        next_command = f"finance_cli tax intake next --year {year}"
+        state = f"{head}."
+    # A handed-off return stays filed: what was recorded after it is information, above the Next line.
+    since_filing = tax_review.changes_since_filing(conn, year) if enabled else None
+    if since_filing and since_filing["lines"]:
+        state = "\n".join([state, *since_filing["lines"]])
     return {
         "data": {
             "tax_year": year,
             "prep_mode": enabled,
             "prep_mode_fact": _public_fact(mode_fact),
             "prep_ack_fact": _public_fact(ack_fact),
-            "next": None if enabled else tax_profile.prep_enable_command(year),
+            "closeout": closeout,
+            "since_filing": since_filing,
+            "next": next_command,
         },
-        "summary": {"prep_mode": enabled},
-        "cli_report": f"tax prep status TY{year}: prep mode is {'on' if enabled else 'off'}.",
+        "summary": {"prep_mode": enabled, "closed_out": closed_out},
+        "cli_report": state + (f"\nNext: {next_command}" if next_command and not items_listed else ""),
     }
 
 
@@ -753,7 +832,9 @@ def handle_map_rollover(args, conn) -> dict[str, Any]:
             next_steps=["finance_cli tax map rollover --from 2025 --to 2026"],
             context={"from_year": from_year, "to_year": to_year},
         )
-    valid_lines = _load_year_or_raise(to_year).schedule_c_lines
+    # A row's line is identified by its label: the IRS renumbers lines between form revisions (other expenses
+    # were 27a through TY2024 and are 27b from TY2025), so the target year's table places each copied row.
+    to_tables = _load_year_or_raise(to_year)
 
     commit = bool(getattr(args, "commit", False))
     reason = str(getattr(args, "reason", None) or "").strip()
@@ -786,14 +867,15 @@ def handle_map_rollover(args, conn) -> dict[str, Any]:
     to_copy: list[dict[str, Any]] = []
     for row in source_rows:
         category_id = str(row["category_id"])
-        if str(row["line_number"]) not in valid_lines:
+        to_line = to_tables.schedule_c_line_for(row["schedule_c_line"])
+        if to_line is None:
             invalid_lines.append(
                 {
                     "category_id": category_id,
                     "category_name": row["category_name"],
                     "line_number": row["line_number"],
                     "schedule_c_line": row["schedule_c_line"],
-                    "reason": f"Line {row['line_number']!r} is not valid in TY{to_year} schedule_c_lines",
+                    "reason": f"Label {row['schedule_c_line']!r} names no line in TY{to_year} schedule_c_lines",
                 }
             )
         elif category_id in existing_category_ids:
@@ -810,7 +892,7 @@ def handle_map_rollover(args, conn) -> dict[str, Any]:
                     "category_id": category_id,
                     "category_name": row["category_name"],
                     "schedule_c_line": row["schedule_c_line"],
-                    "line_number": row["line_number"],
+                    "line_number": to_line,
                     "deduction_pct": float(row["deduction_pct"]),
                     "notes": row["notes"],
                 }
@@ -841,7 +923,7 @@ def handle_map_rollover(args, conn) -> dict[str, Any]:
             """,
             (str(from_year), str(to_year)),
         ).fetchall()
-        if str(row["category_id"]) not in mapped_after
+        if str(row["category_id"]) not in mapped_after and tax_bridge.needs_schedule_c_line(row["category_name"])
     ]
     warnings = [
         f"Category {item['category_name']!r} has {item['txn_count']} active Business expense transaction(s) "
@@ -928,19 +1010,231 @@ def handle_map_rollover(args, conn) -> dict[str, Any]:
     }
 
 
+def _new_map_row(conn, tables, year: int, category: str, line: str | None, preview_command: str) -> dict[str, Any]:
+    """The map row ``tax map set-line`` adds for a category with none in ``year``.
+
+    Its deduction percentage is the canonical seed's for that line's label (deductible meals 50%), else 100%.
+    """
+    from ..db import SCHEDULE_C_SEED_ROWS
+
+    found = conn.execute("SELECT id FROM categories WHERE name = ?", (category,)).fetchone()
+    if found is None:
+        raise ValidationError(
+            f"No category is named {category!r}",
+            error_code="category_not_found",
+            next_steps=[f"finance_cli cat add {shlex.quote(category)}"],
+            context={"year": year, "category": category},
+        )
+    if line is None:
+        raise ValidationError(
+            f"Category {category!r} has no TY{year} Schedule C map row; choose its line",
+            error_code="schedule_c_line_required",
+            next_steps=[f"{preview_command} --line '<line>'"],
+            context={"year": year, "category": category, "lines": dict(tables.schedule_c_lines)},
+        )
+    label = tables.schedule_c_lines[line]
+    pct = next((float(seed_pct) for _name, seed_label, seed_pct, _notes in SCHEDULE_C_SEED_ROWS if seed_label == label), 1.0)
+    category_id = str(found["id"])
+    return {"id": f"{year}:{category_id}", "category_id": category_id, "schedule_c_line": label, "line_number": line,
+            "deduction_pct": pct, "tax_year": year, "notes": None}
+
+
+def handle_map_list(args, conn) -> dict[str, Any]:
+    """``tax map list``: the year's Schedule C map, read-only (each category's line, deduction %, Part V text)."""
+    year = _valid_year_or_raise(_year_or_default(args), flag="--year")
+    _load_year_or_raise(year)
+    rows = tax_bridge.schedule_c_map_rows(conn, tax_year=year)
+    if not rows:
+        next_command = f"finance_cli tax map set-line --year {year} --category '<category>' --line '<line>'"
+        return {"data": {"year": year, "rows": [], "next": next_command}, "summary": {"year": year, "rows": 0},
+                "cli_report": f"Schedule C map TY{year}: no category is mapped. Next: {next_command}"}
+    targets = [f"Line {row['line_number']} " + (row["line_label"] or f"(not on the TY{year} form)") for row in rows]
+    width = max(len(target) for target in targets)
+    name_width = max(len(row["category_name"]) for row in rows)
+    lines = [f"Schedule C map TY{year}: {len(rows)} categor{'y' if len(rows) == 1 else 'ies'} (category -> line, deductible %)"]
+    for row, target in zip(rows, targets):
+        text = f"  {row['category_name']:<{name_width}}  -> {target:<{width}}  {row['deduction_pct']:.0%}"
+        if row["part_v_description"]:
+            text += f"  Part V: {row['part_v_description']}"
+        if row["disagrees_next"]:
+            text += f"  (labelled {row['schedule_c_line']!r}, which disagrees with the form; fix: {row['disagrees_next']})"
+        lines.append(text)
+    lines.append(f"Change a row: finance_cli tax map set-line --year {year} --category '<category>' --line '<line>'")
+    return {"data": {"year": year, "rows": rows}, "summary": {"year": year, "rows": len(rows)},
+            "cli_report": "\n".join(lines)}
+
+
+def handle_map_set_line(args, conn) -> dict[str, Any]:
+    """Put Schedule C map rows for a year on lines of that year's form.
+
+    Each row takes the line and the form's label for it, so its label and line agree by construction and the
+    ``schedule_c_map_disagrees`` ledger-health blocker clears. ``--category`` (with an optional ``--line``) names
+    one row; without ``--line`` the row goes to the line its label names. A category with no map row for the year
+    gets one on ``--line`` (deductible at the canonical seed's percentage for that line, else 100%), so any
+    category, a new one included, can be mapped; on the other-expenses line its name is its Part V description.
+    With no ``--category`` every disagreeing row whose label names a line goes there; a row whose label names no
+    line is listed with the command that places it. Preview by default; ``--commit --reason`` writes one undoable
+    ledger batch.
+    """
+    year = _valid_year_or_raise(_year_or_default(args), flag="--year")
+    tables = _load_year_or_raise(year)
+    category = getattr(args, "category", None)
+    line = getattr(args, "line", None)
+    line = None if line is None else str(line).strip()
+    preview_command = " ".join(
+        ["finance_cli tax map set-line --year", str(year)]
+        + ([f"--category {shlex.quote(category)}"] if category is not None else [])
+        + ([f"--line {shlex.quote(line)}"] if line is not None else [])
+    )
+    if line is not None and category is None:
+        raise ValidationError(
+            "--line needs --category: it places one category's row",
+            error_code="invalid_arguments",
+            next_steps=[f"finance_cli tax map set-line --year {year}"],
+            context={"year": year, "line": line},
+        )
+    if line is not None and line not in tables.schedule_c_lines:
+        raise ValidationError(
+            f"Line {line!r} is not on the TY{year} Schedule C; its lines are {', '.join(tables.schedule_c_lines)}",
+            error_code="invalid_schedule_c_line",
+            next_steps=[f"finance_cli tax map set-line --year {year} --category {shlex.quote(category)} --line '<line>'"],
+            context={"year": year, "line": line, "lines": dict(tables.schedule_c_lines)},
+        )
+    new_row = None
+    if category is None:
+        found = tax_bridge.schedule_c_map_disagreements(conn, tax_year=year)
+        targets = [(item, item["label_line"]) for item in found if item["label_line"]]
+        needs_line = [item for item in found if not item["label_line"]]
+    else:
+        row = conn.execute(
+            """SELECT sm.id AS map_row_id, c.name AS category_name, sm.schedule_c_line, sm.line_number
+                 FROM schedule_c_map sm JOIN categories c ON c.id = sm.category_id
+                WHERE sm.tax_year = ? AND c.name = ?""",
+            (year, category),
+        ).fetchone()
+        if row is None:
+            targets, needs_line = [], []
+            new_row = _new_map_row(conn, tables, year, category, line, preview_command)
+        else:
+            to_line = line or tables.schedule_c_line_for(row["schedule_c_line"])
+            if to_line is None:
+                raise ValidationError(
+                    f"Category {category!r} is labelled {row['schedule_c_line']!r}, which names no TY{year} line; "
+                    "choose the line",
+                    error_code="schedule_c_line_required",
+                    next_steps=[f"{preview_command} --line '<line>'"],
+                    context={"year": year, "category": category, "lines": dict(tables.schedule_c_lines)},
+                )
+            targets, needs_line = [(dict(row), to_line)], []
+    changes, rows = [], []
+    if new_row is not None:
+        changes.append({"table": "schedule_c_map", "pk": new_row["id"], "old": None, "new": new_row})
+        rows.append({"map_row_id": new_row["id"], "category_name": category, "before": None,
+                     "after": {key: new_row[key] for key in ("schedule_c_line", "line_number", "deduction_pct")}})
+    for item, to_line in targets:
+        old = {"schedule_c_line": item["schedule_c_line"], "line_number": str(item["line_number"])}
+        new = {"schedule_c_line": tables.schedule_c_lines[to_line], "line_number": to_line}
+        if old != new:
+            changes.append({"table": "schedule_c_map", "pk": item["map_row_id"], "old": old, "new": new})
+            rows.append({"map_row_id": str(item["map_row_id"]), "category_name": item["category_name"],
+                         "before": old, "after": new})
+    commit = bool(getattr(args, "commit", False))
+    reason = str(getattr(args, "reason", None) or "").strip()
+    commit_command = f"{preview_command} --commit --reason '<reason>'"
+    if commit and not reason:
+        raise ValidationError(
+            "--reason is required with --commit",
+            error_code="missing_reason",
+            next_steps=[commit_command],
+            context={"year": year, "category": category},
+        )
+    plan = LedgerPlan(op="tax.map.set-line", selector={"year": year, "category": category, "line": line},
+                      reason=reason, rows=changes)
+    extra = {"year": year, "rows": rows, "needs_line": needs_line}
+    report = [f"  {row['category_name']!r}: "
+              + (f"line {row['before']['line_number']} {row['before']['schedule_c_line']!r}" if row["before"]
+                 else "no map row")
+              + f" -> line {row['after']['line_number']} {row['after']['schedule_c_line']!r}"
+              + ("" if row["before"] else f", {row['after']['deduction_pct']:.0%} deductible (new row)")
+              for row in rows]
+    report.extend(f"  {item['category_name']!r}: {item['schedule_c_line']!r} on line {item['line_number']} names no "
+                  f"TY{year} line; choose one: {item['next']}" for item in needs_line)
+    if not commit:
+        data = canonical_mutation_envelope(
+            dry_run=True, would_change=len(changes), plan_hash=plan.hash, batch_id=None, backup_path=None,
+            next_command=f"{preview_command} --commit", extra={"side_effects": [], **extra},
+        )
+        head = f"tax map set-line TY{year}: preview, {len(changes)} row(s) to change; no changes written."
+        return {
+            "data": data,
+            "summary": {"dry_run": True, "would_change": len(changes), "needs_line": len(needs_line)},
+            "cli_report": "\n".join([head, *report, *([f"Next: {commit_command}"] if changes else [])]),
+        }
+    readiness = f"finance_cli tax readiness --year {year}"
+    if not changes:
+        data = canonical_mutation_envelope(
+            dry_run=False, would_change=0, plan_hash=plan.hash, next_command=readiness,
+            extra={"side_effects": [], **extra},
+        )
+        return {"data": data, "summary": {"dry_run": False, "changed": 0, "needs_line": len(needs_line)},
+                "cli_report": "\n".join([f"tax map set-line TY{year}: nothing to change.", *report,
+                                         f"Next: {readiness}"])}
+    result = commit_plan(conn, plan, next_command=readiness,
+                         extra={"side_effects": ["schedule_c_map"], "reason": reason, **extra})
+    head = (f"tax map set-line TY{year}: changed {len(changes)} row(s) (undo: finance_cli ledger undo "
+            f"{result['batch_id']} --commit).")
+    return {
+        "data": result,
+        "summary": {"dry_run": False, "changed": len(changes), "needs_line": len(needs_line)},
+        "cli_report": "\n".join([head, *report, f"Next: {readiness}"]),
+    }
+
+
+def _preview_relation(snapshot: dict[str, Any]) -> str:
+    """How a preview export relates to the year's frozen snapshots, and the command that prints a frozen payload."""
+    match, latest = snapshot["matches_frozen"], snapshot["latest_frozen"]
+    if match:
+        return (f"; identical to frozen snapshot {match['id']} (version {match['version']}); "
+                f"its frozen payload: {snapshot['frozen_payload_command']}")
+    if latest:
+        return (f"; differs from the latest frozen snapshot {latest['id']} (version {latest['version']}); "
+                f"its frozen payload: {snapshot['frozen_payload_command']}")
+    return "; no snapshot is frozen for this year yet"
+
+
 def handle_filing_export(args, conn) -> dict[str, Any]:
-    """Export read-only, append with --freeze, or verify the selected frozen year."""
+    """Export read-only, append with --freeze, print a frozen payload with --show, or verify a frozen snapshot."""
     verify = getattr(args, "verify", None)
     if verify:
         row = tax_bridge._filing_snapshot_row(conn, str(verify))
         tax_profile.require_prep_mode(conn, int(row["tax_year"]))
         data = tax_bridge.verify_filing_snapshot(conn, str(verify))
         changed = ", ".join(data["changed_row_ids"]) or "none"
+        if data["status"] == "filed":
+            since, newer = data["since_filing"], data["filed"]["superseded_by"]
+            report = [
+                f"Filing snapshot {verify}: filed (handed off {data['filed']['handed_off_local']}); this is the filed return"
+                + (
+                    f", superseded by snapshot {newer['snapshot_id']} (version {newer['version']}) frozen for a new filing."
+                    if newer
+                    else "."
+                ),
+                *(since["lines"] or ["Nothing was recorded after filing."]),
+            ]
+        else:
+            report = [f"Filing snapshot {verify}: {data['status']}; changed row ids: {changed}"]
+            if data["changes"]:
+                report.append(
+                    "The books changed after the freeze: " + "; ".join(change["summary"] for change in data["changes"])
+                    + f"; freeze again (finance_cli tax filing-export --year {data['year']} --freeze) and request a new review."
+                )
         return {
             "data": data, "summary": {"stale": data["stale"], "changed_rows": len(data["changed_row_ids"])},
-            "cli_report": f"Filing snapshot {verify}: {data['status']}; changed row ids: {changed}",
+            "cli_report": "\n".join(report),
         }
-    year = _year_or_default(args)
+    show = getattr(args, "show", None)
+    shown = tax_bridge._filing_snapshot_row(conn, str(show)) if show else None
+    year = int(shown["tax_year"]) if shown is not None else _year_or_default(args)
     tax_profile.require_prep_mode(conn, year)
     freeze = bool(getattr(args, "freeze", False))
     output_format = getattr(args, "output_format", "json")
@@ -964,6 +1258,23 @@ def handle_filing_export(args, conn) -> dict[str, Any]:
             if output_format in {"md", "both"}:
                 (directory / f"{stem}.md").write_text(markdown, encoding="utf-8")
 
+    if shown is not None:
+        # The frozen payload exactly as stored: the inputs entered into the tax software for this snapshot.
+        frozen = json.loads(shown["payload_json"])
+        emit_outputs(frozen)
+        verify_command = f"finance_cli tax filing-export --verify {shown['id']}"
+        text = [
+            f"Frozen snapshot {shown['id']} (version {shown['version']}) TY{year}: {shown['sha256']}; "
+            f"frozen {shown['created_at']}",
+            *tax_bridge.render_filing_text(frozen),
+            f"Next: {verify_command}",
+        ]
+        return {
+            "data": {**frozen, "next": verify_command},
+            "summary": {**frozen["summary"], "snapshot_id": shown["id"], "version": shown["version"]},
+            "cli_report": rendered["markdown"] if output_format in {"md", "both"} else "\n".join(text),
+        }
+
     if freeze:
         payload = tax_bridge.freeze_filing_export(
             conn, year, allow_blockers=bool(getattr(args, "allow_blockers", False)),
@@ -974,23 +1285,54 @@ def handle_filing_export(args, conn) -> dict[str, Any]:
         payload = tax_bridge.build_filing_export(conn, year)
         emit_outputs(payload)
     markdown = rendered["markdown"]
-    next_command = None if freeze else f"finance_cli tax filing-export --year {year} --freeze"
+    snapshot = payload["snapshot"]
+    if freeze:
+        next_command = None
+    elif payload["blockers"]:
+        next_command = f"finance_cli tax readiness --year {year}"
+    elif snapshot["matches_frozen"]:
+        next_command = snapshot["frozen_payload_command"]
+    else:
+        next_command = f"finance_cli tax filing-export --year {year} --freeze"
     data = canonical_mutation_envelope(
         dry_run=not freeze, would_change=1, plan_hash=payload["meta"]["sha256"],
         next_command=next_command, extra=payload,
     )
+    text = [
+        f"Schedule C filing export TY{year}: {payload['meta']['sha256']}; "
+        f"{payload['summary']['blockers']} blocker(s)"
+        + (f"; frozen snapshot {snapshot['id']} (version {snapshot['version']})" if freeze else
+           "; preview, not frozen" + _preview_relation(snapshot)),
+        *tax_bridge.render_filing_text(payload),
+    ]
+    from .. import tax_review  # noqa: PLC0415 - the scope report's owner
+
+    # What this product does not cover for this return (information; nothing here blocks).
+    data["not_covered"] = tax_review.not_covered(conn, year)
+    text.extend(tax_review.not_covered_lines(data["not_covered"]))
+    if next_command:
+        text.append(f"Next: {next_command}")
     return {
         "data": data, "summary": {**payload["summary"], "dry_run": not freeze, "would_change": 1},
-        "cli_report": markdown if output_format in {"md", "both"} else (
-            f"Schedule C filing export TY{year}: {payload['meta']['sha256']}; "
-            f"{payload['summary']['blockers']} blocker(s)"
-            + (f"; frozen snapshot {payload['snapshot']['id']}" if freeze else "; preview")
-        ),
+        "cli_report": markdown if output_format in {"md", "both"} else "\n".join(text),
     }
 
 
 # The selected snapshot, not a caller's unrelated --year/default, owns verification gating.
 handle_filing_export._prep_gated = True  # type: ignore[attr-defined]
+
+
+class _OutputFormatAction(argparse.Action):
+    """`--output-format md` prints the Markdown itself: it selects the CLI output unless `--format` was given.
+
+    The leaf's ``--format`` default is None, so a ``--format`` given before this option is kept and one given
+    after it overrides it; with neither, the envelope prints as JSON.
+    """
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        if values == "md" and getattr(namespace, "format", None) is None:
+            namespace.format = "cli"
 
 
 # ---------------------------------------------------------------------------
@@ -1109,9 +1451,14 @@ def _register_core(tax_sub, format_parent) -> None:
         p.add_argument("key", nargs="?", default=None)
         p.add_argument("value", nargs="?", default=None)
         p.add_argument("--fact-key", dest="fact_key", default=None)
-        p.add_argument("--value", dest="value_opt", default=None)
+        p.add_argument("--value", dest="value_opt", default=None,
+                       help="The value; JSON for numbers, lists and objects (object shapes are listed below)")
         p.add_argument("--status", default="asserted")
         p.add_argument("--evidence", default=None)
+        p.formatter_class = argparse.RawDescriptionHelpFormatter
+        p.epilog = "Object-valued facts take --value as JSON in this shape:\n" + "\n".join(
+            f"  {question['fact_key']}: {question['value_shape']}"
+            for question in tax_intake.questions.QUESTIONS if question.get("value_shape"))
 
     _leaf(sub, "get", format_parent, "tax.profile.get", "read", "Get a profile fact", _profile_get).set_defaults(
         func=tax_intake.handle_profile_get
@@ -1131,7 +1478,8 @@ def _register_core(tax_sub, format_parent) -> None:
         p.add_argument("--kind", default=None)
         p.add_argument("--institution", default=None)
         p.add_argument("--profile-label", dest="profile_label", default="")
-        p.add_argument("--role", default="unknown")
+        p.add_argument("--role", default=None,
+                       help="business, personal, mixed or unknown (default: business for a source that sends a 1099-NEC, else unknown)")
         p.add_argument("--status", default="active")
         p.add_argument("--opened-on", dest="opened_on", default=None)
         p.add_argument("--closed-on", dest="closed_on", default=None)
@@ -1170,6 +1518,12 @@ def _register_core(tax_sub, format_parent) -> None:
         _add_year(p)
         p.add_argument("--candidate", default=None)
 
+    def _sources_update(p):
+        _add_year(p)
+        p.add_argument("--source", default=None)
+        p.add_argument("--opened-on", dest="opened_on", default=None, help="Date the account opened (YYYY-MM-DD)")
+        p.add_argument("--closed-on", dest="closed_on", default=None, help="Date the account closed (YYYY-MM-DD)")
+
     _leaf(sub, "add", format_parent, "tax.sources.add", "dual", "Add a tax source", _sources_add).set_defaults(
         func=tax_sources.handle_sources_add
     )
@@ -1182,6 +1536,10 @@ def _register_core(tax_sub, format_parent) -> None:
     _leaf(sub, "mark", format_parent, "tax.sources.mark", "mut", "Mark source state", _sources_mark).set_defaults(
         func=tax_sources.handle_sources_mark
     )
+    _leaf(
+        sub, "update", format_parent, "tax.sources.update", "mut",
+        "Record a source's open/close dates (months outside them are not expected)", _sources_update,
+    ).set_defaults(func=tax_sources.handle_sources_update)
     _leaf(sub, "status", format_parent, "tax.sources.status", "read", "Source reconciliation status", _add_year).set_defaults(
         func=tax_sources.handle_sources_status
     )
@@ -1243,6 +1601,8 @@ def _register_core(tax_sub, format_parent) -> None:
         p.add_argument("--evidence-sha256", dest="evidence_sha256", default=None)
         p.add_argument("--evidence-relpath", dest="evidence_relpath", default=None)
         p.add_argument("--notes", default=None)
+        p.add_argument("--confirm", action="store_true", default=False,
+                       help="the user's statement that the payment was for --designated-year (with user_attested, or ledger_txn: recorded as their attestation, the bank row stays linked); without it the payment does not count")
 
     def _payments_verify(p):
         _add_year(p)
@@ -1276,13 +1636,34 @@ def _register_core(tax_sub, format_parent) -> None:
     # 7. prior-year
     _, sub = _group(tax_sub, "prior-year", format_parent, "tax_prior_year_command", "Prior-year return")
 
+    def _add_prior_return_year(p):
+        p.add_argument(
+            "--year", type=int, default=None,
+            help=(
+                "The prior return's own tax year (default: the year before the one being prepared). "
+                "Importing it is part of preparing the next year, so the self-prep acknowledgement "
+                "for --year + 1 gates the import."
+            ),
+        )
+
     def _prior_import(p):
-        _add_year(p)
+        _add_prior_return_year(p)
         p.add_argument("--from-json", dest="from_json", default=None,
-                       help="Agent-extracted strict JSON, not a PDF. AGI and carryover lines require page cites; see finance_cli.tax_prior_year.")
+                       help="Agent-extracted strict JSON, not a PDF. Every extraction line and carryover needs a page "
+                            "cite; the accepted fields are listed below.")
+        p.formatter_class = argparse.RawDescriptionHelpFormatter
+        p.epilog = ("Accepted --from-json fields (any other field is refused by name):\n"
+                    + tax_prior_year.import_fields_help()
+                    + "\nEach extraction line is {\"value\": <integer cents>, \"page\": <PDF page>, \"cite\": <text>}."
+                    + "\nAny schedule_d_line_* line needs all three Schedule D lines plus taxable_income_cents "
+                      "(the capital loss carryover worksheet); taxable_income_cents alone is fine."
+                    + "\nbusiness_area_sqft and total_area_sqft derive the Form 8829 business ratio only when "
+                      "form_set lists Form 8829 (actual method).")
+        p.add_argument("--reveal", action="store_true", default=False,
+                       help="Show AGI, total income and adjustments to income in the output (never in the ledger journal), as `show --reveal` does")
 
     def _prior_show(p):
-        _add_year(p)
+        _add_prior_return_year(p)
         p.add_argument("--reveal", action="store_true", default=False)
 
     _leaf(sub, "import", format_parent, "tax.prior-year.import", "mut", "Import prior-year return", _prior_import).set_defaults(
@@ -1296,7 +1677,8 @@ def _register_core(tax_sub, format_parent) -> None:
     _, sub = _group(tax_sub, "carryforwards", format_parent, "tax_carryforwards_command", "Carryforwards")
     def _carry_set(p):
         _add_year(p)
-        p.add_argument("--from-year", dest="from_year", type=int, default=None)
+        p.add_argument("--from-year", dest="from_year", type=int, default=None,
+                       help="The prior return year the carryforward comes from (default: --year - 1); --year is the year it enters")
         p.add_argument("--item", choices=tax_prior_year.ITEMS, default=None)
         p.add_argument("--jurisdiction", default="US-FED")
         p.add_argument("--amount-cents", dest="amount_cents", type=int, default=None)
@@ -1310,7 +1692,7 @@ def _register_core(tax_sub, format_parent) -> None:
         _add_year(p)
         p.add_argument("--id", dest="carryforward_id", default=None)
 
-    _leaf(sub, "list", format_parent, "tax.carryforwards.list", "read", "List carryforwards", _add_year).set_defaults(
+    _leaf(sub, "list", format_parent, "tax.carryforwards.list", "read", "List carryforwards entering --year (the year being prepared)", _add_year).set_defaults(
         func=tax_prior_year.handle_carryforwards_list
     )
     _leaf(sub, "set", format_parent, "tax.carryforwards.set", "mut", "Set a carryforward", _carry_set).set_defaults(
@@ -1357,10 +1739,16 @@ def _register_core(tax_sub, format_parent) -> None:
         action = p.add_mutually_exclusive_group()
         action.add_argument("--freeze", action="store_true", default=False, help="Append a frozen snapshot")
         action.add_argument("--verify", metavar="SNAPSHOT_ID", default=None)
+        action.add_argument("--show", metavar="SNAPSHOT_ID", default=None,
+                            help="Print a frozen snapshot's payload (the inputs entered into the tax software)")
         p.add_argument("--allow-blockers", action="store_true", default=False)
         p.add_argument("--reason", default=None, help="Required to override blockers when freezing")
         p.add_argument("--note", default=None)
-        p.add_argument("--output-format", choices=("json", "md", "both"), default="json")
+        # The leaf's `--format` defaults to None so `--output-format md` can tell an explicit `--format` apart.
+        p.set_defaults(format=None)
+        p.add_argument("--output-format", choices=("json", "md", "both"), default="json", action=_OutputFormatAction,
+                       help="json: the envelope; md: print the Markdown (the envelope with an explicit --format json); "
+                            "both: the envelope with its Markdown")
         p.add_argument("--output-dir", default=None)
 
     _leaf(tax_sub, "filing-export", format_parent, "tax.filing-export", "read", "Export filing payload", _filing_export).set_defaults(
@@ -1428,6 +1816,19 @@ def _register_core(tax_sub, format_parent) -> None:
     _leaf(sub, "rollover", format_parent, "tax.map.rollover", "mut", "Roll map forward", _add_from_to).set_defaults(
         func=handle_map_rollover
     )
+    _leaf(sub, "list", format_parent, "tax.map.list", "read", "List the year's Schedule C map", _add_year).set_defaults(
+        func=handle_map_list
+    )
+
+    def _map_set_line(p):
+        _add_year(p)
+        p.add_argument("--category", default=None,
+                       help="One category's row, by name as `ledger health` prints it (default: every disagreeing row)")
+        p.add_argument("--line", default=None,
+                       help="Line on that year's form, e.g. 27b (default: the line the row's label names)")
+
+    _leaf(sub, "set-line", format_parent, "tax.map.set-line", "mut",
+          "Put Schedule C map rows on the year's form lines", _map_set_line).set_defaults(func=handle_map_set_line)
 
     # 13. home-office
     _, sub = _group(tax_sub, "home-office", format_parent, "tax_home_office_command", "Home office")

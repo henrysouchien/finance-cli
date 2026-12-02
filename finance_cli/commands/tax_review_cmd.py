@@ -281,6 +281,9 @@ def register(tax_sub: Any, format_parent: Any) -> None:
     def review_plan(p):
         add_year(p)
         p.add_argument("--snapshot", default=None, help="Frozen snapshot id (default: latest)")
+        p.add_argument("--author-run", dest="author_run", default=None, help="Preparer's run or session id")
+        p.add_argument("--author-provider", dest="author_provider", default=None, help="Preparer's model provider")
+        p.add_argument("--author-model", dest="author_model", default=None, help="Preparer's model id")
 
     def review_submit(p):
         add_year(p)
@@ -361,7 +364,11 @@ def register(tax_sub: Any, format_parent: Any) -> None:
     )
 
     # tax gate / tax gate-event record
-    leaf(tax_sub, "gate", format_parent, "tax.gate", "read", "Evaluate the review gate", add_year).set_defaults(
+    def gate(p):
+        add_year(p)
+        p.add_argument("--ack-deadline", dest="ack_deadline", action="store_true", default=False)
+
+    leaf(tax_sub, "gate", format_parent, "tax.gate", "read", "Evaluate the review gate", gate).set_defaults(
         func=_delegate("handle_gate")
     )
 

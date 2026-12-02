@@ -115,3 +115,17 @@ def test_a_pace_needs_data_that_reaches_today_or_the_months_end() -> None:
     # A complete month keeps its (final) figures; a month with no data has no pace.
     assert month_pace_ready(_span("2026-10-29"), "2026-10", TODAY) is True
     assert month_pace_ready(_span("2026-10-14"), "2026-11", TODAY) is False
+
+
+def test_the_first_three_days_of_a_month_are_too_few_to_project() -> None:
+    # Data through today, but only 1-3 days of the month: no pace, and the note says how many days there are.
+    for day in (1, 2, 3):
+        today = date(2026, 12, day)
+        span = _span(today.isoformat())
+        assert month_pace_ready(span, "2026-12", today) is False
+        note = month_note(span, "2026-12", today)
+        assert note.startswith(f"December 2026 has {day} day{'' if day == 1 else 's'} of data (Dec 1")
+        assert "too few to project the month" in note
+    # The fourth day of data makes a pace; data stopping on day 3 while today is day 5 is too few still.
+    assert month_pace_ready(_span("2026-12-04"), "2026-12", date(2026, 12, 4)) is True
+    assert month_pace_ready(_span("2026-12-03"), "2026-12", date(2026, 12, 5)) is False

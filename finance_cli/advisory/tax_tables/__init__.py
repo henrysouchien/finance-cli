@@ -8,9 +8,7 @@ from .loader import (
     SourcedItem,
     UnsupportedTaxYear,
     YearTaxTables,
-    default_prep_year,
     default_year,
-    last_completed_year,
     load_year,
 )
 
@@ -20,8 +18,6 @@ __all__ = [
     "SourcedItem",
     "UnsupportedTaxYear",
     "YearTaxTables",
-    "default_prep_year",
     "default_year",
-    "last_completed_year",
     "load_year",
 ]

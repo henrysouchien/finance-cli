@@ -28,6 +28,11 @@ def test_fresh_db_creates_rulings(tmp_path: Path) -> None:
     assert {"id", "ruling_id", "txn_id", "batch_id", "action", "split_group_id"} <= app_cols
     assert "rulings" in REPLICATED_TABLES and "ruling_applications" in REPLICATED_TABLES
     assert "rulings" in db_module._SYNC_CHANGELOG_TRACKED_TABLES
+    # Migration 120: the exact business amount column travels in the replicated rulings row.
+    with connect(db_path) as conn:
+        assert "business_cents" in {r["name"] for r in conn.execute("PRAGMA table_info(rulings)")}
+        trigger = conn.execute("SELECT sql FROM sqlite_master WHERE name = '_sync_log_rulings_insert'").fetchone()
+        assert "business_cents" in trigger["sql"]
     assert "ruling_applications" in db_module._SYNC_CHANGELOG_TRACKED_TABLES
     assert "rulings" in db_module.PREFERENCE_TABLES
     assert "ruling_applications" in db_module.PREFERENCE_TABLES

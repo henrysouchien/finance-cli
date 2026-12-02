@@ -109,7 +109,7 @@ def test_tieout_counts_deactivated_rows(db_path: Path) -> None:
 
     assert result["data"]["statements"] == [{
         "batch_id": "b1", "file": "/statements/b1.pdf", "section": None,
-        "account_id": "a1", "period": "2025-03-01..2025-03-31", "kind": "checking",
+        "account_id": "a1", "period": "2025-03-01..2025-03-31", "month": "2025-03", "kind": "checking",
         "opening_cents": 100_000, "net_cents": -30_000, "closing_cents": 70_000,
         "status": "matched", "method": "printed_summary",
         "credits_delta_cents": 0, "debits_delta_cents": 0,
@@ -461,3 +461,41 @@ def test_duplicate_endpoints_do_not_hide_disagreeing_boundary_balances(db_path: 
             "next_opening_cents": 80_000, "delta_cents": 10_000,
         }]
         assert result["summary"]["ok"] is False
+
+
+def test_an_imported_statement_that_ties_reconciles_its_source_month_without_a_mark(db_path: Path) -> None:
+    from finance_cli.commands.ingest import run_ingest_tieout
+
+    with connect(db_path) as conn:
+        _account(conn)
+        _account(conn, "a2", "savings")
+        _batch(conn)
+        # No printed period (the statement's month is its latest row) and rows that miss the closing by a cent.
+        _batch(conn, "b2", account_id="a2", transaction_account="a2", period=None, closing=79_999,
+               transaction_date="2025-03-20")
+        for source, account in (("checking", "a1"), ("savings", "a2")):
+            conn.execute("INSERT INTO tax_sources (id, tax_year, kind, institution_name, profile_label) "
+                         "VALUES (?, 2025, 'bank', 'Test Bank', ?)", (source, source))
+            conn.execute("INSERT INTO tax_source_accounts (id, source_id, account_id) VALUES (?, ?, ?)",
+                         (f"link-{account}", source, account))
+        conn.commit()
+        status = tax_sources.handle_sources_status(Namespace(year=2025), conn)
+        sources = {source["id"]: source for source in status["data"]["sources"]}
+        tieout = run_ingest_tieout(_args(account_id="a2"), conn)
+        evidence = conn.execute("SELECT COUNT(*) FROM tax_source_evidence").fetchone()[0]
+    # The import that ties is the month's balance roll: nothing is marked by hand, nothing is written.
+    assert sources["checking"]["matrix"]["2025-03"] == "reconciled" and evidence == 0
+    assert sources["savings"]["matrix"]["2025-03"] == "acquired"
+    step = "finance_cli ingest tieout --year 2025 --account-id a2"
+    assert sources["savings"]["acquired_cells"] == [{
+        "family": "month", "period": "2025-03", "state": "acquired",
+        "detail": ("statement imported, but its rows do not tie to its balances "
+                   "(mismatch: opening $1,000.00, rows -$200.00, closing $799.99)"),
+        "next": step,
+    }]
+    assert f"      Next: {step}" in status["cli_report"].splitlines()
+    # The printed step shows the statement that does not tie, with its figures.
+    assert tieout["cli_report"].splitlines()[1:] == [
+        "- no period /statements/b2.pdf (account a2): mismatch; opening $1,000.00, rows -$200.00, closing $799.99 "
+        "(savings roll)",
+    ]

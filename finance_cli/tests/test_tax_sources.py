@@ -28,8 +28,8 @@ def db_path(tmp_path: Path, monkeypatch) -> Path:
 def _add_source(conn, **overrides) -> str:
     values = {
         "year": YEAR,
-        "kind": "card",
-        "institution": "Test Card",
+        "kind": "bank",
+        "institution": "Test Bank",
         "profile_label": None,
         "role": None,
         "access_mode": None,
@@ -320,7 +320,8 @@ def test_reconciled_with_non_tying_detail_is_rejected_server_side(db_path: Path)
             with pytest.raises(ValidationError) as excinfo:
                 _mark(conn, source_id, "2025-01", "reconciled", detail_json=bad, commit=commit)
             assert excinfo.value.error_code == "reconcile_tieout_failed"
-            assert "opening + net != closing" in str(excinfo.value)
+            assert "bank: opening_cents and closing_cents are the account balance" in str(excinfo.value)
+            assert "opening 1000 + net (500) = 1500, but closing_cents is 9999 (off by 8499)" in str(excinfo.value)
             assert any("tax sources status --year" in step for step in excinfo.value.next_steps)
         assert _evidence_count(conn) == 0
         assert _only_source(_status(conn))["matrix"]["2025-01"] == "unknown"
@@ -381,6 +382,42 @@ def test_credit_account_type_resolved_from_account_row(db_path: Path) -> None:
         with pytest.raises(NotFoundError):
             _mark(conn, source_id, "2025-02", "reconciled", detail_json=detail, account="missing")
         assert _evidence_count(conn) == 1
+
+
+def test_card_balance_roll_reads_balances_as_owed_and_names_the_corrected_command(db_path: Path, capsys) -> None:
+    import shlex
+
+    from finance_cli.__main__ import main
+
+    # The statement: $612.45 owed -> $1,221.31 owed; charges are negative in the ledger.
+    tied = {"opening_cents": 61245, "net_cents": -60886, "closing_cents": 122131}
+    with connect(db_path) as conn:
+        source_id = _add_source(conn, kind="card", institution="Quillfeather Card")
+        _mark(conn, source_id, "2025-03", "reconciled", detail_json=json.dumps(tied))  # no --account: the kind decides
+        with pytest.raises(ValidationError) as charges_positive:
+            _mark(conn, source_id, "2025-04", "reconciled", commit=False, reason="statement ties",
+                  detail_json=json.dumps({**tied, "net_cents": 60886}))
+        with pytest.raises(ValidationError) as balances_negative:
+            _mark(conn, source_id, "2025-05", "reconciled", commit=False, reason="statement ties",
+                  detail_json=json.dumps({"opening_cents": -61245, "net_cents": -60886, "closing_cents": -122131}))
+
+    message = str(charges_positive.value)
+    assert "credit card: opening_cents and closing_cents are the balance owed (positive), net_cents is the ledger change" in message
+    assert "opening 61245 - net (60886) = 359, but closing_cents is 122131 (off by 121772)" in message
+    assert "Read with net_cents's sign flipped (charges negative), the same numbers tie" in message
+    assert charges_positive.value.context["convention"] == "credit_card"
+    fixed = json.dumps(tied, sort_keys=True)
+    assert charges_positive.value.next_steps[0] == (
+        f"finance_cli tax sources mark --year {YEAR} --source {source_id} --kind statement_month --period 2025-04 "
+        f"--state reconciled --reconcile-method balance_roll --detail-json '{fixed}' --commit --reason 'statement ties'"
+    )
+    assert "Read with the balances as positive amounts owed, the same numbers tie" in str(balances_negative.value)
+    assert f"--detail-json '{fixed}'" in balances_negative.value.next_steps[0]
+
+    assert main([*shlex.split(charges_positive.value.next_steps[0])[1:], "--format", "cli"]) == 0
+    capsys.readouterr()
+    with connect(db_path) as conn:
+        assert _only_source(_status(conn))["matrix"]["2025-04"] == "reconciled"
 
 
 @pytest.mark.parametrize(
@@ -586,6 +623,24 @@ def test_account_scoped_evidence_must_cover_every_linked_account(db_path: Path) 
         # A source-level row covers accounts without their own row.
         _mark(conn, source_id, "2025-02", "reconciled")
         assert _only_source(_status(conn))["matrix"]["2025-02"] == "reconciled"
+        # A later source-level reconciled mark counts for accounts whose own rows are only acquired (a manifest
+        # sync after linking writes account rows; the month's reconcile mark is source-level).
+        for acct in ("a1", "a2"):
+            _mark(conn, source_id, "2025-03", "acquired", account=acct)
+        _mark(conn, source_id, "2025-03", "reconciled")
+        status = tax_sources.handle_sources_status(Namespace(year=YEAR), conn)
+    assert _only_source(status["data"])["matrix"]["2025-03"] == "reconciled"
+    assert status["summary"]["complete_verified"] == 0  # other months still unknown
+
+
+def test_a_source_that_sends_a_1099_nec_defaults_to_business(db_path: Path) -> None:
+    expect = json.dumps({"statements": "none", "forms": ["1099-NEC"]})
+    with connect(db_path) as conn:
+        client = _add_source(conn, kind="other", institution="Corvid Analytics", expect=expect)
+        chosen = _add_source(conn, kind="other", institution="Quill Media", expect=expect, role="mixed")
+        bank = _add_source(conn, kind="bank", institution="Ironwood Bank")
+        roles = dict(conn.execute("SELECT id, role FROM tax_sources").fetchall())
+    assert roles == {client: "business", chosen: "mixed", bank: "unknown"}
 
 
 # ---------------------------------------------------------------------------
@@ -729,7 +784,7 @@ def test_list_and_link(db_path: Path) -> None:
     assert listing["year"] == YEAR
     assert [s["id"] for s in listing["sources"]] == [source_id]
     assert listing["sources"][0]["accounts"] == ["acct"]
-    assert listing["sources"][0]["institution"] == "Test Card"
+    assert listing["sources"][0]["institution"] == "Test Bank"
     assert len(everything["sources"]) == 2
 
 
@@ -835,6 +890,7 @@ def _row_counts(conn) -> dict[str, int]:
         ("handle_sources_link", "finance_cli tax sources link"),
         ("handle_sources_dismiss", "finance_cli tax sources dismiss"),
         ("handle_sources_mark", "finance_cli tax sources mark --commit"),
+        ("handle_sources_update", "finance_cli tax sources update --commit"),
     ],
 )
 def test_bare_leaf_returns_zero_row_preview_envelope(db_path: Path, handler: str, next_command: str) -> None:
@@ -866,7 +922,13 @@ def test_bare_leaf_returns_zero_row_preview_envelope(db_path: Path, handler: str
 
 def test_bare_namespace_without_attributes_is_a_preview_too(db_path: Path) -> None:
     with connect(db_path) as conn:
-        for handler in ("handle_sources_add", "handle_sources_link", "handle_sources_dismiss", "handle_sources_mark"):
+        for handler in (
+            "handle_sources_add",
+            "handle_sources_link",
+            "handle_sources_dismiss",
+            "handle_sources_mark",
+            "handle_sources_update",
+        ):
             data = getattr(tax_sources, handler)(Namespace(), conn)["data"]
             assert data["dry_run"] is True and data["would_change"] == 0
         assert _row_counts(conn) == {
@@ -945,3 +1007,217 @@ def test_two_connections_superseding_same_evidence_cell_one_conflicts(db_path: P
         total = conn.execute("SELECT COUNT(*) FROM tax_source_evidence WHERE period = '2025-03'").fetchone()[0]
     assert live == 1
     assert total == 2
+
+
+def test_list_when_empty_names_sources_add_and_lists_sources_otherwise(db_path: Path) -> None:
+    with connect(db_path) as conn:
+        empty = tax_sources.handle_sources_list(Namespace(year=YEAR), conn)
+        assert empty["data"]["next"] == tax_sources.add_source_command(YEAR)
+        assert f"Next: record each bank, card, wallet and other institution: {empty['data']['next']}" in empty["cli_report"]
+        source_id = _add_source(conn, institution="Harborlight Credit Union", kind="bank", role="business")
+        listing = tax_sources.handle_sources_list(Namespace(year=YEAR), conn)
+    assert listing["data"]["next"] is None
+    assert f"- {YEAR} Harborlight Credit Union (bank, business, active); id {source_id}" in listing["cli_report"]
+    assert "Next:" not in listing["cli_report"]
+
+
+def _update(conn, source_id: str, **overrides) -> dict:
+    values = {"year": YEAR, "source": source_id, "opened_on": None, "closed_on": None, "commit": False, "reason": None}
+    values.update(overrides)
+    return tax_sources.handle_sources_update(Namespace(**values), conn)
+
+
+def test_undated_source_lists_each_unknown_cell_with_the_step_that_clears_it(db_path: Path) -> None:
+    with connect(db_path) as conn:
+        source_id = _add_source(conn, institution="Tidewater Bank", kind="bank", role="business")
+        _mark(conn, source_id, "2025-03", "acquired")
+        _mark(conn, source_id, "2025-05", "acquired")
+        status = tax_sources.handle_sources_status(Namespace(year=YEAR), conn)
+
+    opened = (
+        f"finance_cli tax sources update --year {YEAR} --source {source_id} "
+        "--opened-on '<YYYY-MM-DD>' --commit --reason '<why>'"
+    )
+    closed = opened.replace("--opened-on", "--closed-on")
+    acquire = (f"finance_cli ingest manifest sync-evidence --dir '<folder with the downloaded statements>' "
+               f"--year {YEAR}")
+    cells = {cell["period"]: (cell["dates"], cell["next"]) for cell in _only_source(status["data"])["unknown_cells"]}
+    assert cells == {
+        "2025-01": (["opened_on"], opened),
+        "2025-02": (["opened_on"], opened),
+        "2025-04": ([], acquire),
+        **{period: (["closed_on"], closed) for period in MONTHS[5:]},
+    }
+    assert status["summary"]["cells_unknown"] == len(cells)
+    report = status["cli_report"].splitlines()
+    assert report[1] == (f"- Tidewater Bank ({source_id}): bank, business, incomplete; {len(cells)} unknown cell(s); "
+                         "2 acquired cell(s) not yet reconciled")
+    assert report[2:] == [
+        "    2025-01, 2025-02: unknown (no statement recorded and no activity in the books that month; if the account "
+        "was not open then, record the date it opened)",
+        f"      Next: {opened}",
+        "    2025-04: unknown (no statement recorded yet; acquire it and record it from the acquisition manifest)",
+        f"      Next: {acquire}",
+        f"    {', '.join(MONTHS[5:])}: unknown (no statement recorded and no activity in the books that month; if the "
+        "account was not open then, record the date it closed)",
+        f"      Next: {closed}",
+        "    2025-03, 2025-05: acquired (statement on file, not imported yet; importing it ties the balance roll)",
+        "      Next: finance_cli ingest statement --file '<the statement PDF>' --institution 'Tidewater Bank'",
+    ]
+
+
+def test_dates_are_asked_only_when_unknown_and_needed(db_path: Path) -> None:
+    acquire = (f"finance_cli ingest manifest sync-evidence --dir '<folder with the downloaded statements>' "
+               f"--year {YEAR}")
+    with connect(db_path) as conn:
+        # Nothing acquired yet: the statements are what is missing, not the account's dates.
+        source_id = _add_source(conn, institution="Ironwood Bank", kind="bank", role="mixed")
+        fresh = tax_sources.handle_sources_status(Namespace(year=YEAR), conn)
+        assert {cell["next"] for cell in _only_source(fresh["data"])["unknown_cells"]} == {acquire}
+        assert "record the date" not in fresh["cli_report"]
+
+        # Activity in the books shows the account was open that month; a recorded open date is not asked again.
+        conn.execute("INSERT INTO accounts (id, institution_name, account_type) VALUES ('chk', 'Ironwood Bank', 'checking')")
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, dedupe_key, date, description, amount_cents, source) "
+            "VALUES ('t-dec', 'chk', 'dk-dec', '2025-12-03', 'coffee', -450, 'manual')"
+        )
+        conn.execute("UPDATE tax_sources SET opened_on = '2024-06-01' WHERE id = ?", (source_id,))
+        conn.commit()
+        tax_sources.handle_sources_link(Namespace(source=source_id, account="chk", dry_run=False), conn)
+        _mark(conn, source_id, "2025-06", "acquired")
+        status = tax_sources.handle_sources_status(Namespace(year=YEAR), conn)
+    cells = {cell["period"]: cell["dates"] for cell in _only_source(status["data"])["unknown_cells"]}
+    assert cells == {**{period: [] for period in MONTHS[:5]}, **{period: ["closed_on"] for period in MONTHS[6:11]},
+                     "2025-12": []}
+    # The acquired month names the step that reconciles it: importing the statement ties its balance roll.
+    assert _only_source(status["data"])["acquired_cells"] == [{
+        "family": "month", "period": "2025-06", "state": "acquired",
+        "detail": "statement on file, not imported yet; importing it ties the balance roll",
+        "next": "finance_cli ingest statement --file '<the statement PDF>' --institution 'Ironwood Bank'",
+    }]
+    assert status["cli_report"].splitlines()[-2:] == [
+        "    2025-06: acquired (statement on file, not imported yet; importing it ties the balance roll)",
+        "      Next: finance_cli ingest statement --file '<the statement PDF>' --institution 'Ironwood Bank'",
+    ]
+
+
+def test_update_records_dates_and_clears_the_months_outside_them(db_path: Path) -> None:
+    with connect(db_path) as conn:
+        source_id = _add_source(conn, institution="Tidewater Bank", kind="bank")
+        _mark(conn, source_id, "2025-03", "acquired")
+
+        bare = _update(conn, source_id)
+        dated = (
+            f"finance_cli tax sources update --year {YEAR} --source {source_id} "
+            "--opened-on '<YYYY-MM-DD>' --closed-on '<YYYY-MM-DD>' --commit --reason '<why>'"
+        )
+        assert bare["data"]["dry_run"] is True and bare["data"]["would_change"] == 0
+        assert bare["data"]["next"] == dated
+        assert len(bare["data"]["unknown_cells"]) == 11
+        assert bare["cli_report"].splitlines()[-1] == f"Next: {dated}"
+        with pytest.raises(ValidationError) as no_dates:
+            _update(conn, source_id, commit=True, reason="x")
+        assert no_dates.value.error_code == "dates_required" and no_dates.value.next_steps == [dated]
+
+        preview = _update(conn, source_id, opened_on="2025-03-01", closed_on="2025-03-31")
+        commit_command = (
+            f"finance_cli tax sources update --year {YEAR} --source {source_id} "
+            "--opened-on 2025-03-01 --closed-on 2025-03-31 --commit --reason '<why>'"
+        )
+        assert preview["data"]["would_change"] == 1 and preview["data"]["unknown_cells"] == []
+        assert preview["data"]["next"] == commit_command
+        assert preview["cli_report"].splitlines() == [
+            f"tax sources update: would record opened on 2025-03-01, closed on 2025-03-31 on Tidewater Bank "
+            f"({source_id}); unknown cells 11 -> 0. Nothing written.",
+            f"Next: {commit_command}",
+        ]
+        assert conn.execute("SELECT opened_on FROM tax_sources").fetchone()[0] is None
+        with pytest.raises(ValidationError) as no_reason:
+            _update(conn, source_id, opened_on="2025-03-01", commit=True)
+        assert no_reason.value.error_code == "reason_required"
+        with pytest.raises(ValidationError) as backwards:
+            _update(conn, source_id, opened_on="2025-04-01", closed_on="2025-03-31")
+        assert backwards.value.error_code == "invalid_date"
+
+        done = _update(conn, source_id, opened_on="2025-03-01", closed_on="2025-03-31", commit=True, reason="opened and closed in March")
+        assert done["data"]["dry_run"] is False and done["data"]["would_change"] == 1
+        status = _status(conn)
+        row = conn.execute("SELECT opened_on, closed_on FROM tax_sources").fetchone()
+    assert (row["opened_on"], row["closed_on"]) == ("2025-03-01", "2025-03-31")
+    assert _only_source(status)["matrix"] == {"2025-03": "acquired"}
+    assert status["summary"]["cells_unknown"] == 0
+
+
+def test_narrowing_dates_keeps_and_reports_evidence_outside_them(db_path: Path) -> None:
+    with connect(db_path) as conn:
+        source_id = _add_source(conn, institution="Tidewater Bank", kind="bank")
+        february = _mark(conn, source_id, "2025-02", "acquired")["data"]["evidence_id"]
+        _mark(conn, source_id, "2025-03", "acquired")
+        narrowed = {"opened_on": "2025-03-01", "closed_on": "2025-03-31"}
+
+        preview = _update(conn, source_id, **narrowed)
+        done = _update(conn, source_id, **narrowed, commit=True, reason="opened in March")
+        evidence_rows = _evidence_count(conn)
+        status = _status(conn)
+
+    expected = [{
+        "evidence_id": february, "period": "2025-02", "evidence_kind": "statement_month",
+        "state": "acquired", "account_id": None,
+    }]
+    lines = [
+        "1 evidence row(s) fall outside the source's dates: those months are not expected, so this evidence {} "
+        "toward the source. The rows are kept (nothing is deleted); widen the dates to count them again:",
+        f"  2025-02: statement_month acquired ({february})",
+    ]
+    assert preview["data"]["evidence_outside_dates"] == expected
+    assert preview["cli_report"].splitlines()[1:3] == [lines[0].format("would no longer count"), lines[1]]
+    assert done["data"]["evidence_outside_dates"] == expected
+    assert done["cli_report"].splitlines()[1:3] == [lines[0].format("no longer counts"), lines[1]]
+    assert evidence_rows == 2
+    assert _only_source(status)["matrix"] == {"2025-03": "acquired"}
+
+
+def test_re_adding_a_source_names_its_update_step(db_path: Path) -> None:
+    with connect(db_path) as conn:
+        source_id = _add_source(conn, institution="Chase")
+        with pytest.raises(ConflictError) as plain:
+            _add_source(conn, institution="Chase")
+        with pytest.raises(ConflictError) as dated:
+            _add_source(conn, institution="Chase", opened_on="2025-03-01", reason="opened in March")
+    assert plain.value.error_code == "source_exists"
+    assert plain.value.next_steps[1:] == [
+        f"finance_cli tax sources update --year {YEAR} --source {source_id}",
+        f"finance_cli tax sources list --year {YEAR}",
+    ]
+    assert dated.value.next_steps[1] == (
+        f"finance_cli tax sources update --year {YEAR} --source {source_id} "
+        "--opened-on 2025-03-01 --commit --reason 'opened in March'"
+    )
+
+
+def test_second_account_at_one_bank_is_added_under_its_profile_label(db_path: Path) -> None:
+    import shlex
+
+    from finance_cli.__main__ import build_parser
+
+    def run(argv: list[str]):
+        with connect(db_path) as conn:
+            args = build_parser().parse_args(argv)
+            return args.func(args, conn)
+
+    first = run(["tax", "sources", "add", "--year", str(YEAR), "--kind", "bank", "--institution", "Larkmoor Bank",
+                 "--role", "mixed", "--reason", "checking 6614"])["data"]["source_id"]
+    with pytest.raises(ConflictError) as refused:
+        run(["tax", "sources", "add", "--year", str(YEAR), "--kind", "bank", "--institution", "Larkmoor Bank",
+             "--role", "personal", "--opened-on", "2025-05-01", "--reason", "savings 9920"])
+    assert "--profile-label" in refused.value.user_message
+    add_another, update = refused.value.next_steps[:2]
+    assert update.startswith(f"finance_cli tax sources update --year {YEAR} --source {first} ")
+    argv = shlex.split(add_another.replace("<label for this account, e.g. savings 1234>", "savings 9920"))
+    assert argv[:3] == ["finance_cli", "tax", "sources"]
+    second = run(argv[1:])["data"]["source_id"]
+    with connect(db_path) as conn:
+        rows = {row["id"]: dict(row) for row in conn.execute("SELECT id, profile_label, opened_on, role FROM tax_sources")}
+    assert rows[first] == {"id": first, "profile_label": "", "opened_on": None, "role": "mixed"}
+    assert rows[second] == {"id": second, "profile_label": "savings 9920", "opened_on": "2025-05-01", "role": "personal"}

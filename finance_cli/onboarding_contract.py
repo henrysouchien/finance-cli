@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from datetime import date
 from enum import StrEnum
 from typing import Any, Callable
 
+from finance_cli.commands.common import LedgerSpan, months_of_history, transaction_date_span
 from finance_cli.user_provisioning import is_local_program
 
 
@@ -120,38 +120,6 @@ def _ledger_established(conn: sqlite3.Connection) -> bool:
     )
 
 
-def transaction_date_range(conn: sqlite3.Connection) -> tuple[date, date] | None:
-    """First and latest dates of the ledger's active transactions; None when it has none."""
-    try:
-        row = conn.execute(
-            """
-            SELECT MIN(date) AS min_date, MAX(date) AS max_date
-              FROM transactions
-             WHERE is_active = 1
-               AND date IS NOT NULL
-            """
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return None
-
-    min_raw = _row_value(row, "min_date", 0)
-    max_raw = _row_value(row, "max_date", 1)
-    if not min_raw or not max_raw:
-        return None
-    try:
-        return date.fromisoformat(str(min_raw)[:10]), date.fromisoformat(str(max_raw)[:10])
-    except ValueError:
-        return None
-
-
-def _months_of_history(conn: sqlite3.Connection) -> int:
-    span = transaction_date_range(conn)
-    if span is None:
-        return 0
-    min_d, max_d = span
-    return max((max_d.year - min_d.year) * 12 + (max_d.month - min_d.month), 0)
-
-
 def onboarding_signals(conn: sqlite3.Connection) -> dict[str, Any]:
     account_count = _count(conn, "SELECT COUNT(*) FROM accounts WHERE is_active = 1")
     plaid_count = _count(
@@ -169,8 +137,8 @@ def onboarding_signals(conn: sqlite3.Connection) -> dict[str, Any]:
     )
     categorization_rate = round(categorized_count / txn_count, 3) if txn_count > 0 else 0.0
     vendor_memory_count = _count(conn, "SELECT COUNT(*) FROM vendor_memory WHERE is_enabled = 1")
-    months = _months_of_history(conn)
-    span = transaction_date_range(conn)
+    # A ledger with no transactions (or not created yet: no tables, as ``_count`` allows) has no span to read.
+    span = transaction_date_span(conn) if txn_count > 0 else LedgerSpan(None, None, frozenset())
     return {
         "has_accounts": account_count > 0,
         "has_plaid": plaid_count > 0,
@@ -179,13 +147,13 @@ def onboarding_signals(conn: sqlite3.Connection) -> dict[str, Any]:
         "plaid_count": plaid_count,
         "txn_count": txn_count,
         "transaction_count": txn_count,
-        "months_of_history": months,
+        "months_of_history": months_of_history(span),
         "categorization_rate": categorization_rate,
         "vendor_memory_count": vendor_memory_count,
         # The data's own dates. The latest may be months before today (an old statement): it is history, not
         # "this month", which the date block in the system prompt names.
-        "first_transaction_date": span[0].isoformat() if span else None,
-        "latest_transaction_date": span[1].isoformat() if span else None,
+        "first_transaction_date": span.earliest,
+        "latest_transaction_date": span.latest,
     }
 
 

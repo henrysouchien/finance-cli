@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, NamedTuple
 
 from .. import __version__
+from ..advisory.tax_tables import default_year
 from ..exceptions import ValidationError
 from ..models import cents_to_dollars
 
@@ -17,8 +18,9 @@ from ..models import cents_to_dollars
 # Statuses a handler may return without raising. "partial_error" keeps the
 # full data payload in the envelope but exits nonzero. "not_saved" is a commit
 # that could not save (its approved preview is gone): the data is a fresh
-# preview carrying the next step, and the command exits nonzero.
-HANDLER_STATUSES = {"success", "partial_error", "not_saved"}
+# preview carrying the next step, and the command exits nonzero. "not_ready" is a
+# check that found a FAIL: the full report stays in the envelope and the command exits nonzero.
+HANDLER_STATUSES = {"success", "partial_error", "not_saved", "not_ready"}
 
 
 def success_envelope(
@@ -86,7 +88,10 @@ def error_envelope(
         "next_steps": steps,
         "context": error_context,
     }
-    payload["cli_report"] = cli_report or f"Error: {message}"
+    # The CLI form of a refusal carries the same way forward as its JSON form: every next step the message lacks.
+    payload["cli_report"] = cli_report or "\n".join(
+        [f"Error: {message}", *(f"Next: {step}" for step in steps if step not in message)]
+    )
     return payload
 
 
@@ -112,6 +117,19 @@ def local_today() -> date:
 
 def today_iso() -> str:
     return local_today().isoformat()
+
+
+def last_completed_year() -> int:
+    """The year a return is prepared for: the calendar year before ``local_today`` (no tables required)."""
+    return local_today().year - 1
+
+
+def default_prep_year() -> int:
+    """The tax year a prep command works on without ``--year``: ``last_completed_year``, with shipped tables
+    (``UnsupportedTaxYear`` otherwise). Planning commands (``biz tax``, ``tax tables``) use the tables' own
+    ``default_year`` instead: a return is prepared for a year that has ended.
+    """
+    return default_year(last_completed_year())
 
 
 _REPORT_DATE_WORDS = {"today": 0, "yesterday": 1}
@@ -240,21 +258,32 @@ def month_through_label(span: LedgerSpan, month: str, today: date) -> str | None
     return f"through {reach:%b} {reach.day}"
 
 
+def _month_in_progress_data_days(span: LedgerSpan, month: str, today: date) -> int | None:
+    """Days of ``month`` the data covers when ``month`` contains ``today`` and the data reaches within
+    MONTH_END_ALLOWANCE_DAYS of today (its first day to the newest transaction); None otherwise."""
+    through = data_through(span, today)
+    if (
+        through is None
+        or month != f"{today:%Y-%m}"
+        or through < f"{month}-01"
+        or through < (today - timedelta(days=MONTH_END_ALLOWANCE_DAYS)).isoformat()
+    ):
+        return None
+    return date.fromisoformat(through).day
+
+
 def month_pace_ready(span: LedgerSpan, month: str, today: date) -> bool:
     """True when a pace, a month-end projection or an on-track call may be made for ``month``.
 
     A complete month qualifies, and so does the month containing ``today`` while the data reaches
-    within MONTH_END_ALLOWANCE_DAYS of today. Any other month's figure is only what its data shows.
+    within MONTH_END_ALLOWANCE_DAYS of today and covers more than MONTH_END_ALLOWANCE_DAYS of its days:
+    the first days of a month are too few to project from, as its last days are too few to leave out.
+    Any other month's figure is only what its data shows.
     """
     if month_complete(span, month, today):
         return True
-    through = data_through(span, today)
-    return (
-        through is not None
-        and month == f"{today:%Y-%m}"
-        and through >= f"{month}-01"
-        and through >= (today - timedelta(days=MONTH_END_ALLOWANCE_DAYS)).isoformat()
-    )
+    days = _month_in_progress_data_days(span, month, today)
+    return days is not None and days > MONTH_END_ALLOWANCE_DAYS
 
 
 def _long_day(iso: str) -> str:
@@ -292,6 +321,14 @@ def month_note(span: LedgerSpan, month: str, today: date) -> str | None:
             "another month and is not averaged."
         )
     reach = date.fromisoformat(data_through(span, today))
+    days = _month_in_progress_data_days(span, month, today)
+    if days is not None:
+        return (
+            f"{name} has {days} day{'' if days == 1 else 's'} of data ({_day_range(date(year, month_number, 1), reach)}), "
+            f"too few to project the month: its figure covers those days only - no projection, pace, risk of going "
+            f"over or on-track call until {MONTH_END_ALLOWANCE_DAYS + 1} days have data, and it is not comparable "
+            "with another month and is not averaged."
+        )
     gap = _missing_days(reach, month, today)
     gap_text = (
         f"; today is {today:%b} {today.day}, so {gap[0]} ({gap[1]} day{'' if gap[1] == 1 else 's'}) "
@@ -445,18 +482,28 @@ def month_on_track(
     year, month_number = (int(part) for part in month.split("-", 1))
     name = f"{date(year, month_number, 1):%B %Y}"
     gap = None if through is None else _missing_days(date.fromisoformat(through), month, today)
+    early_days = _month_in_progress_data_days(span, month, today)
     if through is None or not month_covered(span, month):
         why, known, fix = (
             f"{name} has no data", "there is no spending figure for it", f"Importing {name}'s transactions answers it."
         )
     else:
-        days = gap[0] if gap else "the rest of the month"
-        missing = f"{days} ({gap[1]} day{'' if gap[1] == 1 else 's'})" if gap else days
-        why = (
-            f"today is {_long_day(today.isoformat())} and the data stops on {_long_day(through)}, so "
-            f"{missing} {'is' if gap and gap[1] == 1 else 'are'} unknown - not $0 and not predictable"
-        )
         reach = date.fromisoformat(through)
+        if early_days is not None:
+            why = (
+                f"only {early_days} day{'' if early_days == 1 else 's'} of {name} "
+                f"({_day_range(date(year, month_number, 1), reach)}) {'has' if early_days == 1 else 'have'} data, "
+                "too few to project the month"
+            )
+            fix = f"A forecast is made once {MONTH_END_ALLOWANCE_DAYS + 1} days of {name} have data."
+        else:
+            days = gap[0] if gap else "the rest of the month"
+            missing = f"{days} ({gap[1]} day{'' if gap[1] == 1 else 's'})" if gap else days
+            why = (
+                f"today is {_long_day(today.isoformat())} and the data stops on {_long_day(through)}, so "
+                f"{missing} {'is' if gap and gap[1] == 1 else 'are'} unknown - not $0 and not predictable"
+            )
+            fix = f"Importing or syncing the transactions for {days} answers it."
         figures = "; ".join(
             f"{budget_name} {fmt_dollars(cents_to_dollars(spent))} spent of {fmt_dollars(cents_to_dollars(budget))}, "
             + (
@@ -467,7 +514,6 @@ def month_on_track(
             for budget_name, spent, budget in budgets
         )
         known = f"through {reach:%b} {reach.day}: {figures or 'each budget spent and left'} - facts, not a direction"
-        fix = f"Importing or syncing the transactions for {days} answers it."
     answer = (
         f"No on-track call and no month-end figure: {why}. The reply is this and nothing more about any "
         f"budget: {known}. Each budget gets its figures and no remark of its own (no 'in particular', 'only "

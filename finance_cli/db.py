@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from datetime import datetime
 import logging
@@ -47,7 +47,7 @@ _SQLCIPHER_CONNECTION_TYPE = getattr(sqlcipher, "Connection", sqlite3.Connection
 log = logging.getLogger(__name__)
 
 MIGRATION_RE = re.compile(r"^(?P<version>\d+)_.*\.sql$")
-SCHEMA_VERSION = 116
+SCHEMA_VERSION = 120
 
 # Reserved migration-number ranges per TAXPREP plan (00-OVERVIEW §3 C15/C30).
 # Gaps inside a range are legal; numbers outside every range are illegal.
@@ -60,6 +60,10 @@ MIGRATION_PLAN_RANGES: dict[str, tuple[int, int]] = {
     "04-agent-workflow-skills": (113, 113),
     "cost-ledger-completeness": (114, 115),
     "web-chat-display": (116, 116),
+    "schedule-c-line-27b": (117, 117),
+    "receipt-transaction-link": (118, 118),
+    "interest-income-category": (119, 119),
+    "ruling-business-cents": (120, 120),
 }
 
 # Explicit reserved assignments within the ranges above. 084 and 085 are
@@ -88,6 +92,10 @@ RESERVED_MIGRATION_ASSIGNMENTS: dict[int, str] = {
     113: "113_tax_review_gate.sql",
     114: "114_cost_ledger_provider_open.sql",
     116: "116_bot_chat_display.sql",
+    117: "117_schedule_c_other_expenses_27b.sql",
+    118: "118_transaction_evidence.sql",
+    119: "119_interest_income_category.sql",
+    120: "120_ruling_business_cents.sql",
 }
 
 DEFAULT_BACKUP_RETENTION_COUNT = 20
@@ -203,6 +211,7 @@ _SYNC_CHANGELOG_TRACKED_TABLES: tuple[str, ...] = (
     "tax_document_boxes",
     "tax_document_lines",
     "agent_artifacts",
+    "transaction_evidence",
     "tax_closeouts",
     "tax_reviews",
     "tax_review_items",
@@ -950,7 +959,7 @@ def _probe_plaintext_sqlite(path: Path, *, immutable: bool = False, integrity_ch
     sql = "PRAGMA integrity_check" if integrity_check else "SELECT count(*) FROM sqlite_master"
     target = _immutable_sqlite_uri(path) if immutable else str(path)
     try:
-        with sqlite3.connect(target, uri=immutable) as probe_conn:
+        with closing(sqlite3.connect(target, uri=immutable)) as probe_conn:
             probe_conn.execute(sql).fetchone()
         return True
     except sqlite3.Error:
@@ -1259,67 +1268,71 @@ def _apply_writer_lock(conn: sqlite3.Connection, path: Path) -> None:
         conn.execute("PRAGMA query_only = 1")
 
 
-# Canonical Schedule C seed rows, mirroring ``migrations/020_business_accounting.sql``
-# (category name, schedule_c_line label, line_number, deduction_pct, notes).
-SCHEDULE_C_SEED_ROWS: tuple[tuple[str, str, str, float, str | None], ...] = (
-    ("Advertising", "Advertising", "8", 1.0, None),
-    ("Transportation", "Car and truck expenses", "9", 1.0, "Requires mileage substantiation; commuting is nondeductible."),
-    ("Bank Charges & Fees", "Commissions and fees", "10", 1.0, "Includes platform and payment-processing commissions."),
-    ("Contract Labor", "Contract labor", "11", 1.0, "1099 contractors."),
-    ("Depreciation", "Depreciation and section 179", "13", 1.0, "Equipment and computers."),
-    ("Insurance", "Insurance (other than health)", "15", 1.0, None),
-    ("Professional Fees", "Legal and professional services", "17", 1.0, None),
-    ("Office Expense", "Office expense", "18", 1.0, None),
-    ("Rent", "Rent or lease (other business property)", "20b", 1.0, None),
-    ("Supplies", "Supplies", "22", 1.0, None),
-    ("Taxes & Licenses", "Taxes and licenses", "23", 1.0, None),
-    ("Travel", "Travel", "24a", 1.0, None),
-    ("Dining", "Deductible meals", "24b", 0.5, "Business meals only."),
-    ("Utilities", "Utilities", "25", 1.0, None),
-    ("Software & Subscriptions", "Other expenses", "27a", 1.0, "SaaS tools and subscriptions."),
-    ("Cost of Goods Sold", "COGS (Part III)", "42", 1.0, "Platform fees and payment processing."),
+# Canonical Schedule C seed rows: (category name, Schedule C line label, deduction_pct, notes). The line number is
+# not stored here: ``seed_schedule_c_map_for_year`` takes it from the year's ``schedule_c_lines`` for the label
+# (other expenses were line 27a through TY2024 and are 27b from TY2025). ``migrations/020_business_accounting.sql``
+# seeded the same rows for TY2025 with the old 27a, which ``117_schedule_c_other_expenses_27b.sql`` corrects.
+SCHEDULE_C_SEED_ROWS: tuple[tuple[str, str, float, str | None], ...] = (
+    ("Advertising", "Advertising", 1.0, None),
+    ("Transportation", "Car and truck expenses", 1.0, "Requires mileage substantiation; commuting is nondeductible."),
+    ("Bank Charges & Fees", "Commissions and fees", 1.0, "Includes platform and payment-processing commissions."),
+    ("Contract Labor", "Contract labor", 1.0, "1099 contractors."),
+    ("Depreciation", "Depreciation and section 179", 1.0, "Equipment and computers."),
+    ("Insurance", "Insurance (other than health)", 1.0, None),
+    ("Professional Fees", "Legal and professional services", 1.0, None),
+    ("Office Expense", "Office expense", 1.0, None),
+    ("Rent", "Rent or lease (other business property)", 1.0, None),
+    ("Supplies", "Supplies", 1.0, None),
+    ("Taxes & Licenses", "Taxes and licenses", 1.0, None),
+    ("Travel", "Travel", 1.0, None),
+    ("Dining", "Deductible meals", 0.5, "Business meals only."),
+    ("Utilities", "Utilities", 1.0, None),
+    ("Software & Subscriptions", "Other expenses", 1.0, "SaaS tools and subscriptions."),
+    ("Cost of Goods Sold", "COGS (Part III)", 1.0, "Platform fees and payment processing."),
 )
+
+# Canonical categories whose business rows never take a Schedule C line, with why. ``Taxes`` holds income-tax
+# payments (federal and state estimated payments, balance due, extension payments; Plaid's TAX_PAYMENT): the return
+# credits them as payments (``tax payments``), and they are deductible on no line of Schedule C even when the
+# business account pays them. Business taxes and licenses (sales tax, business licenses, the employer share of
+# payroll tax) are ``Taxes & Licenses``, line 23. A map row the user adds for one of these categories still wins.
+SCHEDULE_C_OFF_FORM_CATEGORIES: dict[str, str] = {
+    "Taxes": "income-tax payment: credited on the return as a tax payment (tax payments), not a Schedule C expense",
+}
 
 
 def validate_schedule_c_seed_for_year(tax_year: int = 2026) -> list[dict[str, Any]]:
     """Return violations of ``SCHEDULE_C_SEED_ROWS`` against ``tax_year``'s ``schedule_c_lines``.
 
-    An empty list means every canonical seed line exists in the year's shipped
-    Schedule C line map with a matching label.
+    An empty list means every canonical seed label names a line in the year's shipped Schedule C line map.
     """
     from .advisory.tax_tables import load_year
 
-    valid_lines = load_year(int(tax_year)).schedule_c_lines
-    violations: list[dict[str, Any]] = []
-    for category_name, label, line_number, _pct, _notes in SCHEDULE_C_SEED_ROWS:
-        expected = valid_lines.get(line_number)
-        if expected is None:
-            reason = f"line {line_number!r} is not in TY{tax_year} schedule_c_lines"
-        elif expected != label:
-            reason = f"label {label!r} does not match TY{tax_year} label {expected!r} for line {line_number!r}"
-        else:
-            continue
-        violations.append(
-            {
-                "category_name": category_name,
-                "line_number": line_number,
-                "schedule_c_line": label,
-                "reason": reason,
-            }
-        )
-    return violations
+    tables = load_year(int(tax_year))
+    return [
+        {
+            "category_name": category_name,
+            "schedule_c_line": label,
+            "reason": f"label {label!r} names no line in TY{tax_year} schedule_c_lines",
+        }
+        for category_name, label, _pct, _notes in SCHEDULE_C_SEED_ROWS
+        if tables.schedule_c_line_for(label) is None
+    ]
 
 
 def seed_schedule_c_map_for_year(conn: sqlite3.Connection, tax_year: int = 2026) -> int:
     """Idempotently seed ``schedule_c_map`` for ``tax_year``; returns rows inserted.
 
-    Validates the canonical seed against ``load_year(tax_year)`` first and
-    raises ``ValueError`` on any violation. Does not commit.
+    Each row's line number is the year's line for its label. Validates the canonical seed against
+    ``load_year(tax_year)`` first and raises ``ValueError`` on any violation. Does not commit.
     """
+    from .advisory.tax_tables import load_year
+
     violations = validate_schedule_c_seed_for_year(tax_year)
     if violations:
         raise ValueError(f"Schedule C seed invalid for TY{tax_year}: {violations}")
     year = int(tax_year)
+    tables = load_year(year)
 
     def _count() -> int:
         row = conn.execute("SELECT COUNT(*) AS cnt FROM schedule_c_map WHERE tax_year = ?", (year,)).fetchone()
@@ -1329,7 +1342,7 @@ def seed_schedule_c_map_for_year(conn: sqlite3.Connection, tax_year: int = 2026)
 
     seed_canonical_categories(conn, dry_run=False)
     before = _count()
-    for category_name, label, line_number, pct, notes in SCHEDULE_C_SEED_ROWS:
+    for category_name, label, pct, notes in SCHEDULE_C_SEED_ROWS:
         conn.execute(
             """
             INSERT INTO schedule_c_map (id, category_id, schedule_c_line, line_number, deduction_pct, tax_year, notes)
@@ -1338,7 +1351,7 @@ def seed_schedule_c_map_for_year(conn: sqlite3.Connection, tax_year: int = 2026)
              WHERE lower(trim(c.name)) = lower(trim(?))
             ON CONFLICT(category_id, tax_year) DO NOTHING
             """,
-            (label, line_number, pct, year, notes, category_name),
+            (label, tables.schedule_c_line_for(label), pct, year, notes, category_name),
         )
     return _count() - before
 
@@ -1349,11 +1362,15 @@ def initialize_database(
     expected_user_id: str | None = None,
     storage_session_manager=None,
 ) -> None:
-    with connect(
-        db_path,
-        expected_user_id=expected_user_id,
-        storage_session_manager=storage_session_manager,
-    ) as conn:
+    # Closed here: Python's sqlite3 connection sits in a reference cycle (its statement cache), so one left to
+    # go out of scope stays open, holding the WAL, until the garbage collector runs.
+    with closing(
+        connect(
+            db_path,
+            expected_user_id=expected_user_id,
+            storage_session_manager=storage_session_manager,
+        )
+    ) as conn, conn:
         initialize_connection(conn)
 
 
@@ -1704,6 +1721,10 @@ def _apply_special_migration(conn: sqlite3.Connection, version: int, description
         from .cost_tracking import apply_migration_114
 
         apply_migration_114(conn)
+    elif version == 118:
+        _apply_transaction_evidence_migration(conn)
+    elif version == 120:
+        _apply_ruling_business_cents_migration(conn)
     else:
         return False
 
@@ -1784,6 +1805,9 @@ def _repair_special_migration_invariants(conn: sqlite3.Connection) -> None:
     if 102 in applied and _table_exists(conn, "plaid_items"):
         if "link_days_requested" not in _table_columns(conn, "plaid_items"):
             _apply_plaid_days_requested_migration(conn)
+
+    if 120 in applied and _table_exists(conn, "rulings") and "business_cents" not in _table_columns(conn, "rulings"):
+        _apply_ruling_business_cents_migration(conn)
 
     if 85 in applied and any(
         _table_exists(conn, table_name)
@@ -2890,6 +2914,16 @@ def _apply_agent_artifacts_migration(conn: sqlite3.Connection) -> None:
         conn.execute(f'DROP TRIGGER IF EXISTS "_sync_log_agent_artifacts_{op}"')
     _create_sync_changelog_trigger_set(conn, "agent_artifacts")
 
+
+def _apply_transaction_evidence_migration(conn: sqlite3.Connection) -> None:
+    """Migration 118: receipt-to-transaction links, the artifact delete guard, and sync triggers."""
+    conn.executescript((_migration_dir() / "118_transaction_evidence.sql").read_text(encoding="utf-8"))
+    if not _table_exists(conn, "_sync_changelog"):
+        return
+    for op in ("insert", "update", "delete"):
+        conn.execute(f'DROP TRIGGER IF EXISTS "_sync_log_transaction_evidence_{op}"')
+    _create_sync_changelog_trigger_set(conn, "transaction_evidence")
+
 def _apply_tax_closeouts_migration(conn: sqlite3.Connection) -> None:
     """Migration 097: replicated tax_closeouts table + sync triggers."""
     conn.executescript((_migration_dir() / "097_tax_closeouts.sql").read_text(encoding="utf-8"))
@@ -2949,6 +2983,7 @@ _SPECIAL_MIGRATION_INVARIANTS = {
     110: ("agent_artifacts", _apply_agent_artifacts_migration),
     97: ("tax_closeouts", _apply_tax_closeouts_migration),
     113: ("tax_reviews", _apply_tax_review_gate_migration),
+    118: ("transaction_evidence", _apply_transaction_evidence_migration),
 }
 
 
@@ -3018,6 +3053,19 @@ def _apply_plaid_days_requested_migration(conn: sqlite3.Connection) -> None:
     for op in ("insert", "update", "delete"):
         conn.execute(f'DROP TRIGGER IF EXISTS "_sync_log_plaid_items_{op}"')
     _create_sync_changelog_trigger_set(conn, "plaid_items")
+
+
+def _apply_ruling_business_cents_migration(conn: sqlite3.Connection) -> None:
+    """Migration 120: a ruling's exact business share in cents, and refreshed rulings sync triggers."""
+    if not _table_exists(conn, "rulings"):
+        return
+    if "business_cents" not in _table_columns(conn, "rulings"):
+        conn.executescript((_migration_dir() / "120_ruling_business_cents.sql").read_text(encoding="utf-8"))
+    if not _table_exists(conn, "_sync_changelog"):
+        return
+    for op in ("insert", "update", "delete"):
+        conn.execute(f'DROP TRIGGER IF EXISTS "_sync_log_rulings_{op}"')
+    _create_sync_changelog_trigger_set(conn, "rulings")
 
 
 _IMPORT_BATCH_TIEOUT_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -3381,7 +3429,7 @@ def private_ledger_file(path: Path) -> Path:
             sibling_status = sibling.stat()
         except FileNotFoundError:
             continue
-        _narrow_private(sibling, sibling_status, 0o600)
+        _narrow_private(sibling, sibling_status, 0o600, ledger=path)
     return path
 
 
@@ -3401,11 +3449,12 @@ def _create_private_file(path: Path) -> None:
 _UNNARROWABLE_REPORTED: set[Path] = set()
 
 
-def _narrow_private(path: Path, status: os.stat_result, mode: int) -> None:
+def _narrow_private(path: Path, status: os.stat_result, mode: int, *, ledger: Path | None = None) -> None:
     """Narrow ``path`` to ``mode`` when it is wider and this process owns it on a writable filesystem.
 
     A file or directory the program does not own, or one on a read-only filesystem, is used as it
-    is; it is reported once per process instead of failing the open.
+    is; it is reported once per process instead of failing the open. A ledger's ``-wal``/``-shm``/``-journal``
+    (``ledger`` is its main file) take the main file's mode, so they share its one report.
     """
     if not status.st_mode & 0o077:
         return
@@ -3413,8 +3462,9 @@ def _narrow_private(path: Path, status: os.stat_result, mode: int) -> None:
     if status.st_uid == os.geteuid() and not read_only_fs:
         os.chmod(path, mode)
         return
-    if path not in _UNNARROWABLE_REPORTED:
-        _UNNARROWABLE_REPORTED.add(path)
+    reported_as = ledger or path
+    if reported_as not in _UNNARROWABLE_REPORTED:
+        _UNNARROWABLE_REPORTED.add(reported_as)
         log.warning(
             "Ledger path %s is mode %o and cannot be narrowed to %o (owner uid %d, this uid %d, "
             "read-only filesystem: %s); opening it as it is",
@@ -3564,16 +3614,18 @@ def _backup_sqlite_connection_to_path(
     encrypted_user_id: str | None = None,
 ) -> str:
     if encrypted_user_id is None:
-        with sqlite3.connect(str(target_path)) as backup_conn:
+        with closing(sqlite3.connect(str(target_path))) as backup_conn, backup_conn:
             conn.backup(backup_conn)
             backup_conn.commit()
         return str(target_path)
 
-    with open_encrypted_connection(
-        Path(target_path),
-        user_id=encrypted_user_id,
-        check_same_thread=True,
-    ) as backup_conn:
+    with closing(
+        open_encrypted_connection(
+            Path(target_path),
+            user_id=encrypted_user_id,
+            check_same_thread=True,
+        )
+    ) as backup_conn, backup_conn:
         conn.backup(backup_conn)
         backup_conn.commit()
     return str(target_path)

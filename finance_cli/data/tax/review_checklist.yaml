@@ -47,10 +47,10 @@ required_artifacts:
     title: Software diagnostics capture
     severity: blocker
   - id: federal_summary
-    title: Federal tax summary (text + screenshot)
+    title: Federal tax summary page
     severity: major
   - id: state_summary
-    title: State tax summary for every state return (text + screenshot)
+    title: State tax summary page for every state return
     severity: major
   - id: worksheets
     title: Carryforward / NOL / Form 8829 worksheet captures
@@ -76,7 +76,7 @@ deterministic_checks:
     required: true
     gate: G4
   - id: D3
-    title: Software totals (AGI / refund / balance) match expected_totals within the totals tolerance
+    title: Each entry-ready amount the payload lists in expected_totals (today Schedule C fields) matches the software's readback of that same field within the totals tolerance; AGI, tax, refund and balance due are not compared here
     severity: blocker
     mode: deterministic
     required: true
@@ -155,8 +155,14 @@ agent_checks:
     description: >-
       For every credit or deduction claimed (and every one a taxpayer with this profile
       could claim but did not), test eligibility against the current statute or form
-      instructions and cite the source URL with the date it was read.
-    evidence_required: Source URL and as_of date for each eligibility determination.
+      instructions and cite the source URL with the date it was read. Facts only the
+      taxpayer knows (age, whether someone else can claim them, identification number,
+      months of U.S. and state residence, citizenship or residency, Form 2555, qualifying
+      children, investment income, filing status, a past credit disallowance) are listed
+      in the work order's `taxpayer_answers` with who gave each and when. An attested
+      answer is the taxpayer's statement, not verification: cite it as such, and treat an
+      unanswered one as unsupported.
+    evidence_required: Source URL and as_of date for each eligibility determination, and the taxpayer_answers fact keys it relies on.
   - id: A3
     title: Sampled Schedule C substantiation
     severity: blocker
@@ -194,7 +200,12 @@ agent_checks:
     description: >-
       Verify carryforward, NOL and home-office (Form 8829) worksheet captures against the
       frozen carryforward entries; an NOL must never appear as a current-year deduction.
-    evidence_required: Worksheet capture references with sha256 and the carryforward entry keys they tie to.
+      The taxpayer's prior-year answers (`identity.prior_year_folder`,
+      `prior_year.return_filed`, `prior_year.carryovers`, `business.started_or_acquired_year`)
+      are in the work order's `taxpayer_answers`. They are the taxpayer's statements, not
+      verification: a recorded "none" says the taxpayer knows of no carryover or document;
+      tie it to the prior-year return when one exists.
+    evidence_required: Worksheet capture references with sha256, the carryforward entry keys they tie to, and the taxpayer_answers fact keys relied on.
   - id: A7
     title: Discharge of every [VERIFY-LIVE] item
     severity: major
@@ -205,14 +216,19 @@ agent_checks:
       thresholds) is confirmed against the live primary source or listed as an open item.
     evidence_required: URL, as_of date, and the confirmed value for each discharged item.
   - id: A8
-    title: Profit motive and commingling
+    title: Profit motive, commingling and Schedule C business answers
     severity: major
     mode: agent
     required: false
     description: >-
       Assess hobby-loss exposure (profit-motive indicators across years) and personal /
-      business commingling in the sampled lines.
-    evidence_required: Profit-motive indicators considered and commingling findings with row ids.
+      business commingling in the sampled lines. Compare the return's Schedule C business
+      answers (line B code, F accounting method, G material participation, H started or
+      acquired, I and J Forms 1099) with the work order's `taxpayer_answers`; the NAICS code
+      (`business.naics`) and the IRS activity code for line B (`business.irs_activity_code`)
+      are separate facts and may differ. An attested answer is the taxpayer's statement,
+      not verification.
+    evidence_required: Profit-motive indicators considered, commingling findings with row ids, and each Schedule C answer compared with its taxpayer_answers fact key.
   - id: A9
     title: Software diagnostics review
     severity: blocker

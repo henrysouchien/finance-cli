@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from finance_cli.commands.goal_cmd import goal_metric_value
-from finance_cli.onboarding_contract import transaction_date_range
+from finance_cli.commands.common import transaction_date_span
 
 
 @dataclass(frozen=True)
@@ -565,7 +565,7 @@ def build_starter_setup_batch(
     goals = starter_goal_propose(conn, priority, user_type)
     rules = starter_rule_propose(conn, user_type)
     debt_goal = next((goal for goal in goals if goal.metric == "total_debt"), None)
-    span = transaction_date_range(conn)
+    span = transaction_date_span(conn)
     return {
         "summary": {
             "budget_proposals": len(budgets),
@@ -574,8 +574,8 @@ def build_starter_setup_batch(
         },
         # Proposals are built from the data's months, which may end long before today: they are history to plan
         # from, not the current month.
-        "data_from": span[0].isoformat() if span else None,
-        "data_through": span[1].isoformat() if span else None,
+        "data_from": span.earliest,
+        "data_through": span.latest,
         "categorization_pending_count": _uncategorized_count(conn),
         "budget_proposals": [proposal.to_dict() for proposal in budgets],
         "goal_proposals": [proposal.to_dict() for proposal in goals],

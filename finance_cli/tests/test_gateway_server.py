@@ -23,6 +23,7 @@ from finance_cli.db import connect, initialize_database
 from finance_cli.gateway.config import GatewaySettings
 from finance_cli.gateway import prompt as gateway_prompt
 from finance_cli.gateway import server as gateway_server
+from finance_cli.gateway.operator_seat import OPERATOR_SEAT_REFUSED_MESSAGE, OperatorSeatRefused
 from finance_cli.gateway.prompt import (
     _BASE_SYSTEM_PROMPT,
     _WEB_SYSTEM_PROMPT,
@@ -89,6 +90,14 @@ def stub_system_prompt(monkeypatch) -> None:
             _WEB_SYSTEM_PROMPT if channel == "web" else _BASE_SYSTEM_PROMPT
         ),
     )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_gateway_state_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    # setenv-then-delenv so monkeypatch restores "absent" even when create_app mutates os.environ.
+    for name in ("USER_DATA_DIR", "GATEWAY_APPROVAL_DB_PATH"):
+        monkeypatch.setenv(name, "unset")
+        monkeypatch.delenv(name)
 
 
 def _make_settings(
@@ -3366,7 +3375,7 @@ def test_operator_oauth_seat_is_handed_only_to_owner_runs(tmp_path: Path, monkey
     assert owner_run.handle is handle
     assert owner_run.auth_config["operator_seats_admitted"] is True
     for scope in (2, None):
-        with pytest.raises(gateway_server.OperatorSeatRefused) as refused:
+        with pytest.raises(OperatorSeatRefused) as refused:
             resolver(handle, user_scope=scope)
         # The transport types a LookupError from the materializer as
         # `credential_unavailable` (hank_model_transport/capability_execution.py).
@@ -3474,7 +3483,7 @@ def test_chat_init_refuses_the_operator_oauth_seat_to_an_invite_key_with_402(
 
     assert refused.status_code == 402
     assert "credentials_unavailable" in refused.text
-    assert "deployment owner" in refused.text
+    assert refused.json()["message"] == OPERATOR_SEAT_REFUSED_MESSAGE
     assert admitted.status_code == 200
 
 
@@ -3485,7 +3494,7 @@ def test_per_turn_operator_fallback_refuses_the_oauth_seat_to_an_invite_session(
     monkeypatch.setattr(gateway_server, "ChatRuntime", FakeChatRuntime)
     build_runtime = gateway_server._make_build_chat_runtime(_make_settings(tmp_path), FakeMcpClientManager())
 
-    with pytest.raises(gateway_server.OperatorSeatRefused):
+    with pytest.raises(OperatorSeatRefused):
         asyncio.run(
             build_runtime(
                 # Same user id as the roster's owner key, authenticated with an invite key.
@@ -3627,7 +3636,7 @@ def test_refused_job_continuation_writes_no_operator_token_and_retires_an_old_co
     token = set_user_context(_gateway_tool_context(tmp_path, role="invite", user_id="2"))
     try:
         for tenant in (fresh_tenant, old_tenant):
-            with pytest.raises(gateway_server.OperatorSeatRefused):
+            with pytest.raises(OperatorSeatRefused):
                 gateway_server.continuation_operator_auth_config(
                     "anthropic", data_dir=tenant, expected_user_id="2"
                 )

@@ -14,6 +14,7 @@ from ..exceptions import ValidationError
 from ..ledger_guard import count_key
 from ..models import cents_to_dollars
 from ..subscriptions import subscription_burn
+from ..use_type_plan import use_type_applies_sql
 
 logger = logging.getLogger(__name__)
 
@@ -244,8 +245,11 @@ def handle_run(args, conn, rules_path=None) -> dict[str, Any]:
     except Exception:
         pass
     try:
+        # Rows a use type applies to that have none (`use_type_plan.use_type_applies_sql`), as ledger health counts
+        # them: card payments and linked transfer legs are neither business nor personal.
         row = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM transactions WHERE is_active = 1 AND use_type IS NULL"
+            "SELECT COUNT(*) AS cnt FROM transactions t WHERE t.is_active = 1 AND t.use_type IS NULL"
+            f" AND {use_type_applies_sql(conn)}"
         ).fetchone()
         health["null_use_type_count"] = int(row["cnt"]) if row else 0
     except Exception:

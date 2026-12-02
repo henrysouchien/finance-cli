@@ -15,9 +15,9 @@ You are told *what* to verify, never *which merchant*: checklists are data, inst
 
 ## (SK-H2) Inputs and Outputs
 
-Input: the work order from `tax review plan` for the year. It contains the author identity, the frozen snapshot id and hash, the entry readback hash, the deterministic check results (D1-D12), the agent-check list (A1-A10) with inputs and paths, the sampling plan with its recorded seed, and the artifact paths (diagnostics, summaries, worksheets, the printed return).
+Input: the work order from `tax review plan` for the year. It contains the author identity, the frozen snapshot id and hash, the entry readback hash, the deterministic check results (D1-D12), the agent-check list (A1-A10) with inputs and paths, the sampling plan with its recorded seed, the open prior review items (`open_prior_items`), what lies outside the product's deterministic checks (`outside_deterministic_checks`), and the artifact paths (diagnostics, summaries, worksheets, the printed return).
 
-Output: exactly one JSON file that validates against `finance_cli/data/tax/verdict.schema.json`, submitted by the orchestrator with `tax review submit --file <verdict.json>` (preview, then `--commit --reason`). Free-text reports are not accepted: they cannot gate Send.
+Output: exactly one JSON file that validates against `finance_cli/data/tax/verdict.schema.json`, submitted by the orchestrator with `tax review submit --file <verdict.json>` (preview, then `--commit --reason`). Free-text reports are not accepted: they cannot gate Send. The verdict answers the review request that `tax review plan --commit` opened for the current snapshot and readback; submit names that request, and refuses (`no_review_request`) when none is open, so a second verdict needs a new `tax review plan` first.
 
 You do not run `tax handoff`, `tax gate`, or `tax review disposition`, and you never edit the return, the ledger, or any database row. You read and you report.
 
@@ -36,7 +36,7 @@ The CLI recomputes these on `tax review submit` and attaches them under `checks[
 
 - D1: the snapshot hash equals the entered payload hash.
 - D2: `tax entry verify` shows zero unexplained mismatches.
-- D3: the software totals (AGI, refund, balance) match `expected_totals` within tolerance.
+- D3: the software totals the payload declares in `expected_totals` (today Schedule C lines) match within tolerance. It does not test AGI, credits, or the refund or balance due; those are in the work order's `outside_deterministic_checks` and are yours to examine.
 - D4: payments are tied (verified designation, included in the filing).
 - D5: `tax readiness` has zero blockers (dedup candidates, missing use types, unreconciled sources).
 - D6: year-over-year variance per line needs an explanation item when it exceeds the checklist thresholds.
@@ -54,15 +54,26 @@ If a D check fails, say in a finding that you saw the failure (cite the check id
 The ids and required flags are in `finance_cli/data/tax/review_checklist.yaml`, and jurisdiction checks are in `finance_cli/data/tax/state_checklists/NY.yaml` (a `not_supported` result for other states). Each check you perform becomes one entry in `checks[]` with `mode: "agent"`.
 
 - A1: tie the agency's wage-and-income transcript to the income documents. The user downloads the transcript; you extract, and the tie arithmetic is deterministic.
-- A2: eligibility for every credit and deduction claimed (earned income credit, retirement deductibility and plan coverage, saver's credit, state credits), citing the rule URL and date.
+- A2: eligibility for every credit and deduction claimed (earned income credit, retirement deductibility and plan coverage, saver's credit, state credits), citing the rule URL and date. The facts only the taxpayer knows (date of birth, whether someone else can claim them, identification number, months of U.S. and state residence, citizenship or residency, the foreign earned income exclusion, qualifying children, investment income, filing status, a past disallowance) are in the work order's `taxpayer_answers`, each with its status, who gave it and when. An `attested` answer is the taxpayer's own statement, not verification: say in `notes` which determinations rest on it, and treat a `not answered` row as unsupported. A2's `inputs.earned_income_credit_screen` says whether the earned income credit questions were asked (`asked`), why (`reason`: `eic_entry_found`, `profit_and_agi_under_ceiling` or `neither`; `basis` in words) and the figures used; the screen only decides whether to ask, never eligibility.
 - A3: substantiation of the sampled Schedule C rows against source documents.
 - A4: mixed-use and classification consistent with the persisted rulings (phones, subscriptions, home office).
 - A5: state and city completeness. Read the state checklist file and evidence each of its items individually in `notes`; for an unsupported jurisdiction, mark `not_applicable` only if the return has no such filing, otherwise `not_performed`.
-- A6: carryforwards, loss carryovers, and the home-office worksheet agree with the captured software worksheets.
+- A6: carryforwards, loss carryovers, and the home-office worksheet agree with the captured software worksheets. The taxpayer's prior-year answers (`identity.prior_year_folder`, `prior_year.return_filed`, `prior_year.carryovers`, `business.started_or_acquired_year`) are in `taxpayer_answers`. A recorded `none` is the taxpayer's statement that there is no carryover or prior-year document, not proof; tie it to the prior-year return when one exists, and say in `notes` when it rests on the statement alone.
 - A7: every `[VERIFY-LIVE]` item is discharged with a URL and a date.
-- A8: profit-motive and commingling observations.
+- A8: profit-motive and commingling observations, and the Schedule C business answers on the return (line B code, F accounting method, G material participation, H started or acquired, I and J Forms 1099) compared with `taxpayer_answers`. The NAICS code (`business.naics`) and the IRS activity code for line B (`business.irs_activity_code`) are separate facts and may differ. An attested answer is the taxpayer's statement, not verification.
 - A9: read every software diagnostic and account for each one.
 - A10: carry over unresolved items from earlier sessions (disputes, conflicts) and say whether each is closed.
+
+## (SK-H2) Open Prior Items
+
+The work order lists every review item still open for the year in `open_prior_items` (id, check, severity, summary). Answer each one:
+
+- If the return you reviewed now fixes it, add `{"item_id": "<id>", "notes": "<what you checked and where>", "evidence": [...]}` to the verdict's `resolves` array. Only an item a later verdict names this way can be marked fixed; nothing else confirms a fix.
+- If it is not fixed, leave it out of `resolves`. It stays open as it is. Do not raise it again as a new finding unless the problem itself changed.
+- Never list an item you did not check. Naming an item in `resolves` is a claim that it is fixed in this snapshot.
+- `resolves` names only items in the work order's `open_prior_items` (open now, including a waiver or deferral that lapsed for this version). An item that is already fixed, waived, answered or deferred for this version is not open, and `tax review submit` refuses a verdict that names it (`invalid_resolves`). If you re-checked such an item, say so in the matching check's `notes` and leave it out of `resolves`.
+
+A required check you leave `not_performed` keeps one open item per check. A waiver or deferral holds only for the snapshot and readback it was decided on: on the same versions it carries over and no new item opens; after a re-freeze or a new readback it lapses, and the work order lists the item as "waived for an earlier version - needs a fresh decision". Treat such an item as open.
 
 ## (SK-H2) Sampling Plan
 
@@ -74,6 +85,7 @@ Do not eyeball. The work order provides the sampling plan: the largest expense l
 - Web evidence is an official source or the software's own page, fetched live now, with the date. A remembered rule is not evidence.
 - File evidence is a path in the user's workspace plus its hash; screenshots and PDFs are referenced by hash, not embedded.
 - A finding names what it affects (`form`, `line`, `entry_key`) and its recommended action: `fix`, `waive`, `defer_post_filing`, or `answer`. Blockers cannot be deferred.
+- The work order lists what "the product does not check" for this return (`not_covered`: a late simplified home office, equipment without its depreciation form, Form 8829, the state return and A5, state contractor reporting). The product cannot fix those; a finding on one is the user's decision. Give it `answer` when it is not a blocker (the user records it with `--action answered`); a blocker is cleared by the user's waiver. For A5 on a state with no checklist, the item asks for the user's own confirmation of the state return ("I reviewed this <state> state return, snapshot <id> (version <n>), myself, and I accept it as it will be filed.").
 - Severity: `blocker` (cannot go to Send as is), `major`, `minor`, `info`. Do not downgrade to be agreeable.
 
 ## (SK-H2) The not_performed Honesty Rule
@@ -102,6 +114,7 @@ Output shape (`schema_version` 1). Every field name below is part of the contrac
                 "title": "", "detail": "", "affects": [{"form": "", "line": "", "entry_key": ""}],
                 "evidence": [], "recommended_action": "fix|waive|defer_post_filing|answer", "amount_cents": 0}],
   "not_performed": [{"check_id": "", "reason": ""}],
+  "resolves": [{"item_id": "tri_...", "notes": "", "evidence": []}],
   "generated_at": ""
 }
 ```

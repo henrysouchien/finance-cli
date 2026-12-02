@@ -1308,7 +1308,7 @@ WARNING (>80% projected):
 
 **Agent decisions by severity:**
 
-- **`pace_ready` false** (the data stops before today): nothing is at risk, a warning or OK - only a budget already over is listed. The reply is `on_track.answer`: each budget's spent and left to the date the data reaches, and that importing the missing days answers the question.
+- **`pace_ready` false** (the data stops before today, or covers only the month's first 3 days): nothing is at risk, a warning or OK - only a budget already over is listed. The reply is `on_track.answer`: each budget's spent and left to the date the data reaches, and what would answer the question (importing the missing days, or waiting until 4 days of the month have data).
 
 - **OVER**: The budget is already blown. Discuss with the user:
   - Was this a one-time spike or a pattern?
@@ -1326,14 +1326,12 @@ WARNING (>80% projected):
 
 ### Step 3: Early-Month Noise
 
-**Important caveat:** In the first 5-7 days of the month, projections are unreliable. A single grocery run on day 2 extrapolated to 31 days looks like a massive overage.
+**Important caveat:** Early in a month, projections are noisy. A single grocery run on day 2 extrapolated to 31 days looks like a massive overage, so no projection is made until 4 days of the month have data (`pace_ready` stays false; `month_note` says how many days there are).
 
 **Agent decisions:**
-- Days 1-5: Mention that projections are early and may be noisy. Don't recommend drastic action.
-- Days 6-15: Projections stabilize. Flag at-risk categories with moderate confidence.
+- Days 4-7: Projections exist but are early. Don't recommend drastic action.
+- Days 8-15: Projections stabilize. Flag at-risk categories with moderate confidence.
 - Days 16+: Projections are reliable. OVER and AT RISK categories need real attention.
-
-The `low_confidence` flag in the alert data indicates when `days_elapsed < 3`.
 
 ### Integration Points
 

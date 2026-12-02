@@ -150,9 +150,10 @@ def _make_context() -> InterventionContext:
         data_dir=None,
         rules_path=None,
         goals=(),
-        fallback_goal=FallbackGoal(label="3-month emergency fund", target_cents=300_000, is_fallback=True),
+        fallback_goal=FallbackGoal(label="3-month emergency fund", target_cents=300_000, is_fallback=True, current_cents=100_000),
         strategy_prefs=StrategyPrefs(),
         trailing_3mo_avg_expense_cents=100_000,
+        monthly_saving_cents=50_000,
         recent_fires={},
         recent_dismissals={},
         muted_patterns=frozenset(),
@@ -215,9 +216,11 @@ def test_surface_caps_are_applied_at_read_time() -> None:
         interventions=tuple(_make_intervention(f"X-{idx}", action=True) for idx in range(1, 7)),
         context=_make_context(),
     )
-    assert len(result.get_for_surface("dashboard")) == 1
-    assert len(result.get_for_surface("action_queue")) == 5
-    assert len(result.get_for_surface("agent_prompt")) == 3
+    assert [item.pattern_id for item in result.get_for_surface("dashboard")] == ["X-1"]
+    # The queued cards under the hero: the next three with an action, the hero excluded.
+    assert [item.pattern_id for item in result.get_for_surface("action_queue")] == ["X-2", "X-3", "X-4"]
+    # Chat is given what the Dashboard shows: its hero, then its queued cards.
+    assert [item.pattern_id for item in result.get_for_surface("agent_prompt")] == ["X-1", "X-2", "X-3", "X-4"]
 
 
 def test_action_queue_filters_actionless_observations_before_cap() -> None:
@@ -234,10 +237,14 @@ def test_action_queue_filters_actionless_observations_before_cap() -> None:
         "ACT-1",
         "ACT-2",
         "ACT-3",
-        "ACT-4",
-        "ACT-5",
     ]
     assert result.get_for_surface("dashboard")[0].pattern_id == "OBS-1"
+    assert [item.pattern_id for item in result.get_for_surface("agent_prompt")] == [
+        "OBS-1",
+        "ACT-1",
+        "ACT-2",
+        "ACT-3",
+    ]
 
 
 def test_serialize_non_activatable_skill_action_uses_session_context_contract() -> None:
@@ -297,9 +304,10 @@ def test_enforce_anti_patterns_blocks_cooldown_dismissal_and_wrong_context() -> 
         data_dir=None,
         rules_path=None,
         goals=(),
-        fallback_goal=FallbackGoal(label="3-month emergency fund", target_cents=300_000, is_fallback=True),
+        fallback_goal=FallbackGoal(label="3-month emergency fund", target_cents=300_000, is_fallback=True, current_cents=100_000),
         strategy_prefs=StrategyPrefs(),
         trailing_3mo_avg_expense_cents=100_000,
+        monthly_saving_cents=50_000,
         recent_fires={"D-1": NOW - timedelta(days=1)},
         recent_dismissals={},
         muted_patterns=frozenset(),
@@ -311,9 +319,10 @@ def test_enforce_anti_patterns_blocks_cooldown_dismissal_and_wrong_context() -> 
         data_dir=None,
         rules_path=None,
         goals=(),
-        fallback_goal=FallbackGoal(label="3-month emergency fund", target_cents=300_000, is_fallback=True),
+        fallback_goal=FallbackGoal(label="3-month emergency fund", target_cents=300_000, is_fallback=True, current_cents=100_000),
         strategy_prefs=StrategyPrefs(),
         trailing_3mo_avg_expense_cents=100_000,
+        monthly_saving_cents=50_000,
         recent_fires={},
         recent_dismissals={"D-1": NOW - timedelta(days=2)},
         muted_patterns=frozenset(),
@@ -340,9 +349,10 @@ def test_enforce_anti_patterns_blocks_muted_pattern() -> None:
         data_dir=None,
         rules_path=None,
         goals=(),
-        fallback_goal=FallbackGoal(label="3-month emergency fund", target_cents=300_000, is_fallback=True),
+        fallback_goal=FallbackGoal(label="3-month emergency fund", target_cents=300_000, is_fallback=True, current_cents=100_000),
         strategy_prefs=StrategyPrefs(),
         trailing_3mo_avg_expense_cents=100_000,
+        monthly_saving_cents=50_000,
         recent_fires={},
         recent_dismissals={},
         muted_patterns=frozenset({"D-1"}),
@@ -385,8 +395,30 @@ def test_tier4_ladder_uses_signed_goal_delta_for_shortfalls() -> None:
     assert result.dollar_impact_cents == 30_000
     assert result.tier4_is_fallback is True
     assert result.tier4_ladder is not None
-    assert "progress at risk" in result.tier4_ladder
-    assert "faster" not in result.tier4_ladder
+    # $300 against a $500/mo saving pace (~$115/week) is about 3 weeks of progress.
+    assert result.tier4_ladder == (
+        "If you're aiming at a 3-month emergency fund (~$3,000.00), this puts about 3 weeks of progress at risk."
+    )
+
+
+def test_tier4_ladder_never_claims_more_weeks_than_remain_and_says_nothing_once_the_goal_is_met() -> None:
+    from dataclasses import replace
+
+    ctx = _make_context()  # $3,000 target, $1,000 held, $500/mo saving pace: about 17 weeks to go.
+    big_gain = _make_intervention("B-1", tiers=(1, 4), dollar_impact_cents=1_000_000)
+    small_gain = _make_intervention("B-1", tiers=(1, 4), dollar_impact_cents=10_000)
+
+    [bounded] = intervention_engine._apply_tier4_ladders(ctx, [big_gain])
+    [single] = intervention_engine._apply_tier4_ladders(ctx, [small_gain])
+    met_ctx = replace(ctx, fallback_goal=replace(ctx.fallback_goal, current_cents=300_000))
+    [met] = intervention_engine._apply_tier4_ladders(met_ctx, [big_gain])
+
+    assert bounded.tier4_ladder == (
+        "If you're aiming at a 3-month emergency fund (~$3,000.00), that's 17 weeks faster. "
+        "Want me to lock that as your goal?"
+    )
+    assert single.tier4_ladder is not None and "that's 1 week faster." in single.tier4_ladder
+    assert met.tier4_ladder is None
 
 
 def test_run_engine_respects_cooldown_and_dismissal_history(db_path: Path) -> None:
@@ -399,9 +431,11 @@ def test_run_engine_respects_cooldown_and_dismissal_history(db_path: Path) -> No
         baseline = run_engine(conn, now=NOW)
         assert any(item.pattern_id == "C-5" for item in baseline.interventions)
 
-        _seed_intervention_log(conn, pattern_id="C-5", fired_at="2026-04-01 12:00:00", surface="agent_prompt")
-        cooled_down = run_engine(conn, delivery_surface="agent_prompt", now=NOW)
+        _seed_intervention_log(conn, pattern_id="C-5", fired_at="2026-04-01 12:00:00", surface="telegram")
+        cooled_down = run_engine(conn, delivery_surface="email", now=NOW)
         assert all(item.pattern_id != "C-5" for item in cooled_down.interventions)
+        # A push cools down only later pushes: chat and the Dashboard still carry it.
+        assert any(item.pattern_id == "C-5" for item in run_engine(conn, delivery_surface="agent_prompt", now=NOW).interventions)
 
     second_db = db_path.parent / "finance_dismissal.db"
     initialize_database(second_db)

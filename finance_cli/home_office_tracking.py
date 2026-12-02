@@ -190,7 +190,7 @@ def compare_home_office(
 
 
 def handle_compare(args, conn: sqlite3.Connection, *, rules_path: Path | None = None) -> dict[str, Any]:
-    from finance_cli.advisory.tax_tables import default_prep_year
+    from finance_cli.commands.common import default_prep_year
 
     year = getattr(args, "year", None)
     return compare_home_office(conn, year=default_prep_year() if year is None else year, rules_path=rules_path)

@@ -120,9 +120,13 @@ def test_input_size_measures_utf8_bytes_not_characters() -> None:
     assert decision.code == "tool_input_too_large"
 
 
-def test_tax_gate_default_year_follows_the_prep_year_rule_even_without_tables() -> None:
+def test_tax_gate_default_year_follows_the_prep_year_rule_even_without_tables(monkeypatch) -> None:
     from datetime import date
 
-    assert gateway_interceptors._resolve_default_tax_year(date(2026, 11, 29)) == 2025
+    from finance_cli.commands import common
+
+    monkeypatch.setattr(common, "local_today", lambda: date(2026, 11, 29))
+    assert gateway_interceptors._resolve_default_tax_year() == 2025
     # No tables ship for 2030; the gate still checks the last completed year, never a fixed one.
-    assert gateway_interceptors._resolve_default_tax_year(date(2031, 2, 1)) == 2030
+    monkeypatch.setattr(common, "local_today", lambda: date(2031, 2, 1))
+    assert gateway_interceptors._resolve_default_tax_year() == 2030

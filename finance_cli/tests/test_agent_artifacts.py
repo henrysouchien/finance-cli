@@ -159,6 +159,80 @@ def test_committed_put_is_idempotent_and_delete_retains_bytes(store, tmp_path, m
     assert (root / record["rel_path"]).read_bytes() == PDF
 
 
+def test_list_cli_report_is_one_readable_line_per_artifact(store):
+    conn, _ = store
+    empty = artifacts.handle_list(SimpleNamespace(), conn)["cli_report"]
+    assert empty.splitlines() == [
+        "agent artifact list: no artifacts indexed.",
+        "Next: finance_cli agent artifact put --file <path> --commit --reason '<reason>'",
+    ]
+    record = register_pdf(conn)
+    lines = artifacts.handle_list(SimpleNamespace(), conn)["cli_report"].splitlines()
+    assert lines[0] == "agent artifact list: 1 indexed artifact(s)"
+    assert lines[1] == (
+        f"  {record['id']}  {record['created_at']}  form.pdf  {len(PDF)} bytes  application/pdf  producer agent"
+        f"  sha256 {record['sha256']}"
+    )
+
+
+def test_show_verify_and_delete_print_readable_reports(store):
+    conn, _ = store
+    record = register_pdf(conn)
+    head = [
+        f"  name form.pdf  {len(PDF)} bytes  application/pdf  producer agent  created {record['created_at']}",
+        f"  sha256 {record['sha256']}",
+    ]
+    shown = artifacts.handle_show(SimpleNamespace(id=record["id"]), conn)["cli_report"].splitlines()
+    assert shown == [
+        f"agent artifact show: {record['id']}",
+        *head,
+        "  stored at taxdocs/form.pdf (in the finance data directory)",
+        '  metadata {"kind": "source"}',
+        f"Next: finance_cli agent artifact verify --id {record['id']}",
+    ]
+    verified = artifacts.handle_verify(SimpleNamespace(sha256=record["sha256"]), conn)
+    assert verified["data"]["integrity"]["bytes_match"] is True
+    assert verified["cli_report"].splitlines() == [
+        f"agent artifact verify: the stored bytes match the index for {record['id']}",
+        *head,
+        "  stored at taxdocs/form.pdf (present); size, content type and sha256 all match",
+    ]
+    preview = artifacts.handle_delete(SimpleNamespace(id=record["id"]), conn)
+    assert preview["cli_report"].splitlines() == [
+        f"[PREVIEW] agent artifact delete: would remove the index entry {record['id']}; its bytes stay at "
+        "taxdocs/form.pdf for ledger undo and any sha256 reference. Nothing saved.",
+        *head,
+        f"Next: finance_cli agent artifact delete --id {record['id']} --commit --reason '<reason>'",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tamper", "problem", "path_state"),
+    [
+        (PDF.replace(b"valid", b"wrong"), "artifact integrity: sha256 mismatch", "present"),
+        (None, "artifact bytes unavailable: taxdocs/form.pdf", "missing: no file at that path"),
+    ],
+)
+def test_verify_refusal_names_the_mismatch_and_how_to_repair_it(store, tamper, problem, path_state):
+    conn, root = store
+    record = register_pdf(conn)
+    stored = root / record["rel_path"]
+    if tamper is None:
+        stored.unlink()
+    else:
+        stored.write_bytes(tamper)
+    with pytest.raises(ValidationError) as refused:
+        artifacts.handle_verify(SimpleNamespace(id=record["id"]), conn)
+    assert refused.value.error_code == "artifact_integrity_failed"
+    assert str(refused.value) == (
+        f"[artifact_integrity_failed] agent artifact verify: the stored bytes do NOT match the index for {record['id']} "
+        f"(form.pdf, sha256 {record['sha256']}): {problem}; stored at taxdocs/form.pdf ({path_state})"
+    )
+    assert refused.value.context["integrity"]["bytes_match"] is False
+    assert refused.value.next_steps[0].endswith(f"then check again: finance_cli agent artifact verify --id {record['id']}")
+    assert f"finance_cli agent artifact delete --id {record['id']} --commit --reason '<why>'" in refused.value.next_steps[1]
+
+
 @pytest.mark.parametrize("tamper,expected", [(b"%PDF-", "size_bytes"),
     (PDF.replace(b"valid", b"wrong"), "sha256"), (b"!" * len(PDF), "magic_bytes")])
 def test_verified_resolution_detects_integrity_failure(store, tamper, expected):
@@ -537,7 +611,8 @@ def test_mcp_artifact_mutations_preview_first_then_commit(artifact_mcp, monkeypa
     }
     before = snapshot(conn, root)
     preview = mcp_server.agent_artifact_put(**options)
-    assert preview == artifacts.handle_put(SimpleNamespace(**options), conn)
+    direct = artifacts.handle_put(SimpleNamespace(**options), conn)
+    assert preview == {key: value for key, value in direct.items() if key != "cli_report"}
     assert preview["data"]["dry_run"] is True
     assert preview["data"]["would_change"] == 1
     assert preview["data"]["batch_id"] is None and preview["data"]["backup_path"] is None
@@ -557,7 +632,8 @@ def test_mcp_artifact_mutations_preview_first_then_commit(artifact_mcp, monkeypa
     before = snapshot(conn, root)
     deletion = {"sha256": record["sha256"], "reason": "remove index"}
     preview = mcp_server.agent_artifact_delete(**deletion)
-    assert preview == artifacts.handle_delete(SimpleNamespace(**deletion), conn)
+    direct = artifacts.handle_delete(SimpleNamespace(**deletion), conn)
+    assert preview == {key: value for key, value in direct.items() if key != "cli_report"}
     assert preview["data"]["dry_run"] is True and preview["data"]["would_change"] == 1
     assert preview["data"]["batch_id"] is None and preview["data"]["bytes_retained"] is True
     assert snapshot(conn, root) == before

@@ -17,6 +17,8 @@ from .ai_client import default_model, send_request
 from .ai_egress import normalize_ai_egress_mode
 from .billing import has_active_engagement, resolve_request
 from .cost_tracking import estimate_ai_cost_usd6, record_and_settle_cost
+from .gateway.operator_seat import OperatorSeatRefused, anthropic_material_config, operator_credential_for_run
+from .gateway.user_keys import load_gateway_user_key_set
 
 logger = logging.getLogger(__name__)
 
@@ -237,6 +239,15 @@ def _billing_settings(settings: Any | None) -> Any:
     )
 
 
+def _runs_as_deployment_owner(user: Mapping[str, Any] | None, settings: Any | None) -> bool:
+    """Whether this warm runs for the deployment owner (the `GATEWAY_USER_KEYS` owner), the only tenant an
+    operator OAuth seat serves. With no tenant the warm is the operator's own process."""
+    if user is None:
+        return True
+    roster = load_gateway_user_key_set(getattr(settings, "gateway_user_keys", None))
+    return roster.is_deployment_owner(user.get("user_id"))
+
+
 def _resolve_billable_model(
     *,
     user: Mapping[str, Any] | None,
@@ -376,6 +387,13 @@ def warm_editorial_cache(
         api_key = _provider_key(provider_name)
         if not api_key:
             return {"warmed": 0, "skipped": "api_key_missing"}
+        try:
+            operator_credential_for_run(
+                anthropic_material_config(api_key), run_owner=_runs_as_deployment_owner(user, settings)
+            )
+        except OperatorSeatRefused:
+            logger.info("editorial_cache_skip reason=operator_seat_owner_only user_id=%s", (user or {}).get("user_id"))
+            return {"warmed": 0, "skipped": "operator_seat_owner_only"}
 
         raw, usage = send_fn(
             provider_name,

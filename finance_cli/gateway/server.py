@@ -105,6 +105,11 @@ import yaml
 from ..uploads import upload_reference, user_uploads_dir
 from .code_exec_preamble import FINANCE_PRELUDE
 from .config import MAX_CHAT_MESSAGE_CHARS, GatewaySettings, load_settings
+from .operator_seat import (
+    anthropic_material_config,
+    is_anthropic_oauth,
+    operator_credential_for_run,
+)
 from .user_keys import GatewayUserKeySet, load_gateway_user_key_set
 from .call_scope import is_reserved_arg, scoped_call_input
 from .interceptors import (
@@ -833,7 +838,7 @@ def continuation_operator_auth_config(
         or os.getenv("ANTHROPIC_API_KEY")
         or "sk-ant-api03-placeholder"
     ).strip()
-    if not raw_token.startswith("sk-ant-oat"):
+    if not is_anthropic_oauth(raw_token):
         return {
             "provider": provider,
             "auth_mode": "api",
@@ -846,7 +851,7 @@ def continuation_operator_auth_config(
         remove_anthropic_oauth_record(store_file, setup_token_account_identity(raw_token))
     # auth_store_path selects the *deployment* store, not a workspace cache.
     # The owner can use the seat without ever enrolling it in the job directory.
-    return _operator_credential_for_run(
+    return operator_credential_for_run(
         {
             "provider": provider,
             "auth_mode": "oauth",
@@ -1749,39 +1754,6 @@ def _finance_run_context(
     )
 
 
-class OperatorSeatRefused(NoCredentialError, LookupError):
-    """The operator's OAuth seat, refused to a run that is not the deployment owner's.
-
-    A `NoCredentialError` where the gateway resolves credentials (typed
-    `credentials_unavailable`), and a `LookupError` where the transport
-    materializes a service credential (typed `credential_unavailable`).
-    """
-
-
-def _anthropic_material_config(raw: str) -> dict[str, str]:
-    """Auth fields for Anthropic key material: OAuth (`sk-ant-oat…`) rides as a bearer, anything else as an API key."""
-    if raw.startswith("sk-ant-oat"):
-        return {"auth_mode": "oauth", "auth_token": raw}
-    return {"auth_mode": "api", "api_key": raw}
-
-
-def _operator_credential_for_run(auth_config: Mapping[str, Any], *, run_owner: bool) -> dict[str, Any]:
-    """The operator's credential as one run may use it.
-
-    An operator OAuth seat (`sk-ant-oat…` material) serves only the deployment
-    owner's runs, so a non-owner never receives its bearer. An operator API key
-    serves every run.
-    """
-    cfg = dict(auth_config)
-    if str(cfg.get("auth_token") or "").startswith("sk-ant-oat") and not run_owner:
-        raise OperatorSeatRefused(
-            "The operator's Anthropic subscription seat serves only the deployment owner; "
-            "connect your own Anthropic key."
-        )
-    cfg[ANTHROPIC_OPERATOR_SEATS_ADMITTED_FIELD] = run_owner
-    return cfg
-
-
 # The call a UserScopedDispatcher is running in this task, the approval a person gave it on a surface, and the
 # preview its approval card shows (``card``, for a tool whose card is its own preview).
 _DISPATCHING_CALL: ContextVar[dict[str, Any] | None] = ContextVar("finance_dispatching_call", default=None)
@@ -2336,7 +2308,7 @@ def _build_auth_config(settings: GatewaySettings) -> Dict[str, Any]:
         "max_tokens": settings.max_tokens,
         "effort": "high" if settings.thinking else "none",
         "thinking_enabled_requested": bool(settings.thinking),
-        **_anthropic_material_config(settings.anthropic_auth_token),
+        **anthropic_material_config(settings.anthropic_auth_token),
     }
 
 
@@ -2447,7 +2419,7 @@ def enroll_user_anthropic_credential(
     env = _user_pool_environ(data_root=data_root)
     try:
         user_store_path = resolve_anthropic_auth_store_path({}, environ=env, user_scope=scope)
-        if not trimmed.startswith("sk-ant-oat"):
+        if not is_anthropic_oauth(trimmed):
             _retire_user_api_key_records(user_store_path, scope=scope, environ=env)
             return None
         enroll_anthropic_setup_token(trimmed, store_path=user_store_path)
@@ -2504,7 +2476,7 @@ def _enroll_deployment_fallback_credential(raw_credential: str) -> tuple[str | N
     service_store_path = _service_anthropic_store_path(env)
     cfg = {"auth_store_path": str(service_store_path)}
     try:
-        if trimmed.startswith("sk-ant-oat"):
+        if is_anthropic_oauth(trimmed):
             enroll_anthropic_setup_token(trimmed, store_path=service_store_path)
             return None, service_store_path
         enrolled = register_anthropic_static_credential(
@@ -2742,7 +2714,7 @@ def _make_credentials_resolver(
                 }
                 if enrolled is not None:
                     byok_fields["credential_source"] = enrolled.source_metadata()
-                return {"billing_mode": "byok", **byok_fields, **_anthropic_material_config(user_key)}
+                return {"billing_mode": "byok", **byok_fields, **anthropic_material_config(user_key)}
             remove_user_anthropic_credentials(str(user_id), data_root=data_root)
             if not fallback_auth_token:
                 raise NoCredentialError(
@@ -2750,8 +2722,8 @@ def _make_credentials_resolver(
                     "Configure a BYOK key or enroll an account in the gateway credential pool "
                     "(set ANTHROPIC_AUTH_TOKEN as fallback; ambient ANTHROPIC_API_KEY is not read)."
                 )
-            metered = _operator_credential_for_run(
-                {"billing_mode": "metered", **_anthropic_material_config(fallback_auth_token)},
+            metered = operator_credential_for_run(
+                {"billing_mode": "metered", **anthropic_material_config(fallback_auth_token)},
                 run_owner=run_owner,
             )
             deployment_ref, service_store_path = _enroll_deployment_fallback_credential(
@@ -3569,7 +3541,10 @@ def _make_build_chat_runtime(
                     "accounts, transactions, balances, memory, or stored financial "
                     "records. No finance tools or code execution are available in "
                     "this mode; answer only from the current user message and "
-                    "general financial knowledge.\n"
+                    "general financial knowledge. When the user wants answers from their "
+                    "own data, name the setting that controls it: the AI privacy setting in "
+                    "Settings, now Redacted (Full lets you read their records). Never call it "
+                    "\"privacy mode\" or tell them to turn privacy off.\n"
                     "</privacy>"
                 )
                 if isinstance(system_prompt, list):
@@ -3956,7 +3931,7 @@ def _make_build_chat_runtime(
         )
         # A session the credentials resolver did not bind runs on the operator's
         # own credential.
-        effective_auth = getattr(session, "auth_config", None) or _operator_credential_for_run(
+        effective_auth = getattr(session, "auth_config", None) or operator_credential_for_run(
             auth_config, run_owner=run_is_deployment_owner
         )
         capability_execution = _resolve_capability_execution_for_turn(
@@ -5102,7 +5077,7 @@ def create_app(settings: GatewaySettings | None = None) -> Any:
         # visible (resolver, per-turn fallback, host placement).
         return MaterializedCredential(
             handle=handle,
-            auth_config=_operator_credential_for_run(
+            auth_config=operator_credential_for_run(
                 service_auth_config,
                 run_owner=gateway_user_key_set.is_deployment_owner(user_scope),
             ),

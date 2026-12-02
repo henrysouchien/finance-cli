@@ -10,7 +10,7 @@ import pytest
 
 from finance_cli import analytics, cost_tracking
 from finance_cli.__main__ import main
-from finance_cli.category_seed import CATEGORY_HIERARCHY, INCOME_NAMES
+from finance_cli.category_seed import CATEGORY_HIERARCHY, INCOME_NAMES, seed_canonical_categories
 from finance_cli.commands import setup_cmd
 from finance_cli.db import connect, initialize_database, set_cli_context
 from finance_cli.plaid_client import PlaidConfigStatus
@@ -21,6 +21,11 @@ def _run_cli(args: list[str], capsys) -> tuple[int, dict]:
     code = main(args)
     payload = json.loads(capsys.readouterr().out)
     return code, payload
+
+
+def _check_exit(payload: dict) -> int:
+    """The exit code of ``setup check``: nonzero exactly when a check FAILs."""
+    return 1 if any(check["status"] == "FAIL" for check in payload["data"]["checks"]) else 0
 
 
 def _configure_paths(tmp_path: Path, monkeypatch, *, disable_dotenv: bool = True) -> tuple[Path, Path, Path]:
@@ -89,6 +94,28 @@ def test_setup_init_is_idempotent(tmp_path: Path, monkeypatch, capsys) -> None:
     assert second_code == 0
     assert second_payload["data"]["categories"]["created"] == 0
     assert second_payload["data"]["categories"]["updated"] == 0
+    assert set(second_payload["data"]["schedule_c_map"].values()) == {0}
+
+
+def test_setup_init_maps_business_categories_to_schedule_c_lines(tmp_path: Path, monkeypatch, capsys) -> None:
+    """A new ledger's business rows reach the return without a prior year's map to roll forward."""
+    from finance_cli.commands import ledger_cmd
+
+    db_path, _, _ = _configure_paths(tmp_path, monkeypatch)
+    code, payload = _run_cli(["setup", "init"], capsys)
+    assert code == 0
+    assert all(count > 0 for count in payload["data"]["schedule_c_map"].values())
+    with connect(db_path) as conn:
+        category = conn.execute("SELECT id FROM categories WHERE name = 'Software & Subscriptions'").fetchone()["id"]
+        conn.execute("INSERT INTO accounts (id, institution_name, account_type) VALUES ('acct', 'Bank', 'checking')")
+        conn.execute(
+            "INSERT INTO transactions (id, account_id, dedupe_key, date, description, amount_cents, use_type, "
+            "category_id, source) VALUES ('t', 'acct', 'k', '2025-03-01', 'Hosting', -1200, 'Business', ?, 'manual')",
+            (category,),
+        )
+        conn.commit()
+        health = ledger_cmd.compute_ledger_health(conn, 2025)
+    assert health["checks"]["schedule_c_unmapped"]["ok"], health["checks"]["schedule_c_unmapped"]
 
 
 def test_setup_init_reconciles_existing_wrong_category_state(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -151,6 +178,9 @@ def test_setup_init_dry_run_makes_no_changes(tmp_path: Path, monkeypatch, capsys
     with connect(db_path) as conn:
         count = conn.execute("SELECT COUNT(*) AS n FROM categories").fetchone()["n"]
     assert count == 0
+    assert all(count > 0 for count in payload["data"]["schedule_c_map"].values())
+    with connect(db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM schedule_c_map").fetchone()["n"] == 0
 
 
 def test_setup_init_does_not_overwrite_existing_env(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -240,9 +270,15 @@ def test_setup_check_reports_missing_plaid_as_fail(tmp_path: Path, monkeypatch, 
     )
 
     code, payload = _run_cli(["setup", "check"], capsys)
-    assert code == 0
+    assert (code, payload["status"]) == (1, "not_ready")
     plaid_check = _check_by_id(payload, "plaid")
     assert plaid_check["status"] == "FAIL"
+
+    # The CLI form still prints the whole report, and exits nonzero.
+    assert main(["setup", "check", "--format", "cli"]) == 1
+    report = capsys.readouterr().out
+    assert "[FAIL] Plaid:" in report
+    assert f"fail={payload['data']['counts']['fail']}" in report
 
 
 def test_setup_check_warns_when_aws_missing(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -260,7 +296,7 @@ def test_setup_check_warns_when_aws_missing(tmp_path: Path, monkeypatch, capsys)
     )
 
     code, payload = _run_cli(["setup", "check"], capsys)
-    assert code == 0
+    assert code == _check_exit(payload)
     aws_check = _check_by_id(payload, "aws")
     assert aws_check["status"] == "WARN"
 
@@ -270,7 +306,7 @@ def test_setup_check_reports_env_path_when_dotenv_disabled(tmp_path: Path, monke
     env_path.write_text("PLAID_CLIENT_ID=a\n", encoding="utf-8")
 
     code, payload = _run_cli(["setup", "check"], capsys)
-    assert code == 0
+    assert code == _check_exit(payload)
     dotenv_check = _check_by_id(payload, "dotenv")
     assert str(env_path.resolve()) in dotenv_check["detail"]
 
@@ -354,7 +390,7 @@ def test_setup_check_includes_seed_data_once(
         args.extend(["--profile", "tax", "--year", "2025"])
     code, payload = _run_cli(args, capsys)
 
-    assert code == 0
+    assert code == _check_exit(payload)
     assert calls == ([2025, 2025] if profile == "tax" else [None])
     assert [check["id"] for check in payload["data"]["checks"]].count("seed_data") == 1
     check = _check_by_id(payload, "seed_data")
@@ -742,7 +778,7 @@ def test_setup_status_env_check_uses_explicit_rules_path(tmp_path: Path, monkeyp
     )
 
     with connect(db_path) as conn:
-        setup_cmd._seed_canonical_categories(conn, dry_run=False)
+        seed_canonical_categories(conn, dry_run=False)
         conn.commit()
 
         result = setup_cmd.handle_status(
@@ -869,7 +905,7 @@ def test_setup_check_ledger_target_fails_on_empty_default_db_with_candidate_dir(
     default_dir = tmp_path / "default_data"
     default_db, _ = _patch_platform_default(tmp_path, monkeypatch, default_dir=default_dir, candidate_dir=candidate_dir)
     code, payload = _run_cli(["setup", "check"], capsys)
-    assert code == 0
+    assert code == _check_exit(payload)
     check = _check_by_id(payload, "ledger_target")
     assert check["status"] == "FAIL"
     assert check["next_step"] == f"export FINANCE_CLI_DATA_DIR={candidate_dir}"
@@ -883,7 +919,7 @@ def test_setup_check_ledger_target_passes_on_populated_ledger(tmp_path, monkeypa
     db_path, _, _ = _configure_paths(tmp_path, monkeypatch)
     _seed_txn(db_path, "txn_populated_1")
     code, payload = _run_cli(["setup", "check"], capsys)
-    assert code == 0
+    assert code == _check_exit(payload)
     check = _check_by_id(payload, "ledger_target")
     assert check["status"] == "OK"
     assert check["txn_total"] >= 1
@@ -1031,7 +1067,7 @@ def test_setup_check_profile_tax_empty_default_db_fails_with_candidate_dir(tmp_p
     default_dir = tmp_path / "default_data"
     default_db, _ = _patch_platform_default(tmp_path, monkeypatch, default_dir=default_dir, candidate_dir=candidate_dir)
     code, payload = _run_cli(["setup", "check", "--profile", "tax", "--year", "2025"], capsys)
-    assert code == 0
+    assert code == _check_exit(payload)
     check = _check_by_id(payload, "ledger_target")
     assert check["status"] == "FAIL"
     assert check["scope"] == "server"
@@ -1048,7 +1084,7 @@ def test_setup_check_profile_tax_populated_ledger_ok_with_txn_year(tmp_path, mon
     db_path, _, _ = _configure_paths(tmp_path, monkeypatch)
     _seed_txn(db_path, "txn_tax_year_1")
     code, payload = _run_cli(["setup", "check", "--profile", "tax", "--year", "2025"], capsys)
-    assert code == 0
+    assert code == _check_exit(payload)
     check = _check_by_id(payload, "ledger_target")
     assert check["status"] == "OK"
     assert check["scope"] == "server"
@@ -1081,16 +1117,33 @@ def test_setup_check_profile_tax_provider_credits_follow_ai_keys(tmp_path, monke
     _tax_profile_env(tmp_path, monkeypatch)
     db_path, _, _ = _configure_paths(tmp_path, monkeypatch)
     _seed_txn(db_path)
+    monkeypatch.delenv("BSC_API_KEY", raising=False)
     _, payload = _run_cli(["setup", "check", "--profile", "tax", "--year", "2025"], capsys)
     credits = _check_by_id(payload, "provider_credits")
     assert credits["status"] == "WARN"
-    assert credits["next_step"] == "Set ANTHROPIC_API_KEY or OPENAI_API_KEY in .env"
+    assert credits["next_step"] == (
+        "Set BSC_API_KEY (bank statement converter), or ANTHROPIC_API_KEY or OPENAI_API_KEY, in .env"
+    )
     _, probe_payload = _run_cli(["setup", "check", "--profile", "tax", "--year", "2025", "--probe"], capsys)
     assert _check_by_id(probe_payload, "provider_credits")["status"] == "FAIL"
     assert probe_payload["data"]["probe"] is True
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
     _, keyed_payload = _run_cli(["setup", "check", "--profile", "tax", "--year", "2025"], capsys)
     assert _check_by_id(keyed_payload, "provider_credits")["status"] == "OK"
+
+
+def test_setup_check_profile_tax_statement_only_user_needs_no_plaid_or_ai(tmp_path, monkeypatch, capsys) -> None:
+    _tax_profile_env(tmp_path, monkeypatch)
+    db_path, _, _ = _configure_paths(tmp_path, monkeypatch)
+    _seed_txn(db_path)
+    for key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "PLAID_CLIENT_ID", "PLAID_SECRET", "PLAID_ENV"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("BSC_API_KEY", "bsc-test")
+    _, payload = _run_cli(["setup", "check", "--profile", "tax", "--year", "2025", "--probe"], capsys)
+    assert _check_by_id(payload, "provider_credits")["status"] == "OK"
+    assert _check_by_id(payload, "ai_keys")["status"] == "WARN"
+    assert _check_by_id(payload, "plaid")["detail"].startswith("Not needed")
+    assert _check_by_id(payload, "plaid")["status"] == "WARN"
 
 
 def test_setup_check_profile_tax_offline_makes_zero_network_calls(tmp_path, monkeypatch, capsys) -> None:
@@ -1109,7 +1162,7 @@ def test_setup_check_profile_tax_offline_makes_zero_network_calls(tmp_path, monk
     monkeypatch.setattr(socket, "create_connection", _forbidden)
     monkeypatch.setattr(socket, "getaddrinfo", _forbidden)
     code, payload = _run_cli(["setup", "check", "--profile", "tax", "--year", "2025"], capsys)
-    assert code == 0
+    assert code == _check_exit(payload)
     assert calls == []
     assert _check_by_id(payload, "ledger_target")["status"] == "OK"
 
@@ -1119,7 +1172,7 @@ def test_setup_check_profile_tax_missing_external_skill_fails(tmp_path, monkeypa
     db_path, _, _ = _configure_paths(tmp_path, monkeypatch)
     _seed_txn(db_path)
     code, payload = _run_cli(["setup", "check", "--profile", "tax", "--year", "2025"], capsys)
-    assert code == 0
+    assert code == _check_exit(payload)
     check = _check_by_id(payload, "external_skills")
     assert check["status"] == "FAIL"
     assert check["scope"] == "client"
@@ -1276,7 +1329,7 @@ def test_setup_check_year_without_profile_does_not_trigger_false_txn_total_zero_
     default_db, _ = _patch_platform_default(tmp_path, monkeypatch, default_dir=default_dir, candidate_dir=candidate_dir)
     _seed_txn(default_db, "txn_2025_only")
     code, payload = _run_cli(["setup", "check", "--year", "2024"], capsys)
-    assert code == 0
+    assert code == _check_exit(payload)
     check = _check_by_id(payload, "ledger_target")
     assert check["status"] == "OK"
     assert check["txn_total"] == 1
@@ -1295,7 +1348,7 @@ def test_setup_check_profile_tax_plaid_health_warns_on_needs_reauth(tmp_path, mo
         )
         conn.commit()
     code, payload = _run_cli(["setup", "check", "--profile", "tax", "--year", "2025"], capsys)
-    assert code == 0
+    assert code == _check_exit(payload)
     plaid_check = _check_by_id(payload, "plaid_health")
     assert plaid_check["status"] == "WARN"
     assert plaid_check["next_step"] == "finance_cli plaid status"
@@ -1447,7 +1500,7 @@ def test_setup_check_profile_tax_tax_tables_warns_for_provisional_year(tmp_path,
     monkeypatch.setattr(tax_cmd, "_today", lambda: date(2026, 10, 22))
     assert "tax_tables" in [p.check_id for p in setup_cmd.get_tax_check_providers()]
     code, payload = _run_cli(["setup", "check", "--profile", "tax", "--year", "2025"], capsys)
-    assert code == 0
+    assert code == _check_exit(payload)
     check = _check_by_id(payload, "tax_tables")
     assert check["label"] == "Tax tables"
     assert check["scope"] == "server"
@@ -1512,6 +1565,7 @@ def test_ai_keys_checks_configured_provider(tmp_path, monkeypatch, capsys, profi
     from finance_cli.commands import ingest
 
     _tax_profile_env(tmp_path, monkeypatch)
+    monkeypatch.delenv("BSC_API_KEY", raising=False)
     db_path, _, rules_path = _configure_paths(tmp_path, monkeypatch)
     rules_path.write_text(
         "ai_parser:\n  provider: openai\n  model: gpt-6-luna\n",
@@ -1524,7 +1578,7 @@ def test_ai_keys_checks_configured_provider(tmp_path, monkeypatch, capsys, profi
     if profile:
         args.extend(["--profile", profile, "--year", "2025"])
     code, payload = _run_cli(args, capsys)
-    assert code == 0
+    assert code == _check_exit(payload)
     check = _check_by_id(payload, "ai_keys")
     assert check["status"] == "FAIL"
     assert check["provider"] == "openai"
@@ -1595,8 +1649,7 @@ def test_setup_invalid_ai_config_reports_failure(
     rules_path.write_text(config, encoding="utf-8")
     _seed_txn(db_path)
     code, payload = _run_cli(["setup", command], capsys)
-    assert code == 0
-    assert payload["status"] == "success"
+    assert (code, payload["status"]) == ((1, "not_ready") if command == "check" else (0, "success"))
     env = payload["data"] if command == "check" else payload["data"]["env"]
     assert env["ready"] is False
     check = next(row for row in env["checks"] if row["id"] == "ai_keys")

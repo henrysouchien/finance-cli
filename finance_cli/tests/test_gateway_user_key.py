@@ -11,6 +11,7 @@ from agent_gateway import AuthConfig, MissingUserIdError
 
 from finance_cli.gateway import server as gateway_server
 from finance_cli.gateway.config import GatewaySettings
+from finance_cli.gateway.operator_seat import OperatorSeatRefused
 from finance_cli.gateway.prompt import _BASE_SYSTEM_PROMPT, _WEB_SYSTEM_PROMPT
 from finance_cli.gateway.user_keys import load_gateway_user_key_set
 
@@ -122,7 +123,7 @@ def test_credentials_resolver_binds_identity_to_gateway_user_key() -> None:
 
     # The cli key is the same user's invite key: its role, not the shared user
     # id, decides, so the operator's OAuth seat is refused to it.
-    with pytest.raises(gateway_server.OperatorSeatRefused):
+    with pytest.raises(OperatorSeatRefused):
         asyncio.run(
             resolver(
                 "cli-user-key",

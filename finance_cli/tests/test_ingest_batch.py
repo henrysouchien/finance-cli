@@ -123,6 +123,8 @@ def test_default_pdf_batch_preserves_account_in_preview_and_commit(
         folder / "chase_1234_stmt_2025_01.pdf",
         ["Checking Account ending 1234\n01/03/2025 COFFEE -10.00"],
     )
+    # A manifest holds only receipts its byte rule accepts: a statement PDF of at least 5120 bytes.
+    pdf.write_bytes(pdf.read_bytes() + b"%" + b"0" * 5120 + b"\n")
     with connect(db_path) as conn:
         _account(conn, "checking", "1234", institution="Chase")
         conn.commit()

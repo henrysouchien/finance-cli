@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import json
+import shlex
 from argparse import Namespace
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 
-from finance_cli import ledger_guard, tax_intake, tax_profile
+from finance_cli import ledger_guard, tax_intake, tax_profile, tax_sources
 from finance_cli.db import connect, initialize_database
 from finance_cli.exceptions import ValidationError
 from finance_cli.tax_intake import questions
@@ -41,11 +43,9 @@ def _fact(fact_key: str, value: Any, status: str = "asserted", **extra: Any) -> 
 
 
 def _all_pending(conn, tax_year: int) -> list[dict[str, Any]]:
-    """Every pending question, enumerated section by section (a turn is capped at 8)."""
-    out: list[dict[str, Any]] = []
-    for section in questions.SECTIONS:
-        out.extend(tax_intake.next_questions(conn, tax_year, section=section)["pending"])
-    return out
+    """Every pending question; a turn is capped at 8, so the cap is lifted for enumeration."""
+    with mock.patch.object(tax_intake, "MAX_QUESTIONS_PER_TURN", len(questions.QUESTIONS)):
+        return tax_intake.next_questions(conn, tax_year, limit=len(questions.QUESTIONS))["pending"]
 
 
 def _pending_keys(conn, tax_year: int) -> set[str]:
@@ -73,10 +73,16 @@ FULL_2025: list[dict[str, Any]] = [
     _fact("business.employees", False),
     _fact("business.other_income_types", []),
     _fact("business.naics", "541511"),
+    _fact("business.irs_activity_code", "541510", "attested"),
+    _fact("business.accounting_method", "cash", "attested"),
+    _fact("business.material_participation", True, "attested"),
+    _fact("business.started_or_acquired_year", 2019, "attested"),
+    _fact("business.payments_requiring_1099", False, "attested"),
     _fact("home_office.method", "actual"),
     _fact("home_office.exclusive_use", True, "attested"),
     _fact("home_office.office_sqft", 120),
     _fact("home_office.total_sqft", 900),
+    _fact("home_office.expenses", {"rent": {"direct_cents": 0, "indirect_cents": 2_400_000}}),
     _fact("home_office.same_space_as_prior_year", True),
     _fact("health.coverage_type", "marketplace"),
     _fact("health.premiums_paid", {"annual_cents": 960000, "tie": {"attested": True}}),
@@ -84,7 +90,29 @@ FULL_2025: list[dict[str, Any]] = [
     _fact("assets.digital_assets", False),
     _fact("assets.foreign_accounts", True),
     _fact("assets.foreign_accounts_detail", "Wise UK, highest balance GBP 8000"),
+    _fact("prior_year.return_filed", "filed", "attested"),
+    _fact("prior_year.carryovers", ["none"], "attested"),
+    _fact("payments.estimated_payments_made", False, "attested"),
 ]
+
+# Asked only under conditions FULL_2025 does not meet: the earned income credit questions need a
+# frozen return that could carry the credit, and line J needs line I answered yes.
+NOT_IN_FULL_2025 = {
+    "credits.date_of_birth",
+    "credits.spouse_date_of_birth",
+    "credits.claimable_as_dependent",
+    "credits.qualifying_child_of_another",
+    "credits.taxpayer_id",
+    "credits.months_main_home_in_us",
+    "credits.months_main_home_in_state",
+    "credits.us_citizen_or_resident_all_year",
+    "credits.foreign_earned_income_exclusion",
+    "credits.eic_qualifying_children",
+    "credits.investment_income_cents",
+    "credits.separated_spouse_rule",
+    "credits.prior_credit_disallowed",
+    "business.filed_required_1099s",
+}
 
 STICKY_KEYS = {
     "identity.filing_status",
@@ -105,6 +133,9 @@ RECONFIRM_KEYS = {
     "business.revenue_platforms",
     "business.income_matchers",
     "business.employees",
+    "business.irs_activity_code",
+    "business.accounting_method",
+    "business.started_or_acquired_year",
     "home_office.method",
     "home_office.exclusive_use",
     "health.coverage_type",
@@ -116,9 +147,15 @@ VOLATILE_KEYS = {
     "identity.extension_filed",
     "institutions.inventory_confirmed",
     "business.other_income_types",
+    "business.material_participation",
+    "business.payments_requiring_1099",
     "home_office.same_space_as_prior_year",
+    "home_office.expenses",
     "health.premiums_paid",
     "assets.digital_assets",
+    "prior_year.return_filed",
+    "prior_year.carryovers",
+    "payments.estimated_payments_made",
 }
 
 
@@ -130,26 +167,38 @@ VOLATILE_KEYS = {
 def test_catalog_entries_are_well_formed_and_cover_canonical_keys() -> None:
     keys = [question["fact_key"] for question in questions.QUESTIONS]
     assert len(keys) == len(set(keys))
-    assert len(keys) >= 16
-    assert set(keys) == STICKY_KEYS | RECONFIRM_KEYS | VOLATILE_KEYS
+    assert set(keys) == STICKY_KEYS | RECONFIRM_KEYS | VOLATILE_KEYS | NOT_IN_FULL_2025
     for question in questions.QUESTIONS:
         assert question["section"] in questions.SECTIONS
         assert question["answer_type"] in questions.ANSWER_TYPES
         assert question["reuse"] in questions.REUSE_MODES
         assert question["evidence_required"] in questions.EVIDENCE_REQUIREMENTS
-        assert bool(question["options"]) == (question["answer_type"] == "enum")
+        if question["answer_type"] == "enum":
+            assert question["options"]
+        elif question["answer_type"] not in ("text", "list"):
+            assert question["options"] == []
         for option in question["options"]:
             assert {"value", "label", "impact_hint"} <= set(option)
         for condition in question["applies_if"]:
             assert condition["op"] in questions.APPLIES_IF_OPS
             assert condition["fact_key"] in keys
+        assert set(question.get("requires", ())) <= set(questions.PREREQUISITES)
+        assert set(question.get("relevant_if", ())) <= set(questions.LEDGER_SIGNALS)
     by_key = questions.QUESTIONS_BY_KEY
-    assert {key for key in keys if by_key[key]["reuse"] == "sticky"} == STICKY_KEYS
-    assert {key for key in keys if by_key[key]["reuse"] == "reconfirm"} == RECONFIRM_KEYS
-    assert {key for key in keys if by_key[key]["reuse"] == "volatile"} == VOLATILE_KEYS
+    full = set(keys) - NOT_IN_FULL_2025
+    assert {key for key in full if by_key[key]["reuse"] == "sticky"} == STICKY_KEYS
+    assert {key for key in full if by_key[key]["reuse"] == "reconfirm"} == RECONFIRM_KEYS
+    assert {key for key in full if by_key[key]["reuse"] == "volatile"} == VOLATILE_KEYS
     assert by_key["health.premiums_paid"]["evidence_required"] == "ledger_tie"
     assert by_key["home_office.exclusive_use"]["evidence_required"] == "attest"
     assert by_key["institutions.inventory_confirmed"]["evidence_required"] == "attest"
+    assert by_key["institutions.inventory_confirmed"]["requires"] == ["tax_sources"]
+    # Taxpayer-only facts are the taxpayer's attestation; every credit question waits on the screen.
+    for key in keys:
+        if key.startswith(("credits.", "prior_year.")) or by_key[key].get("form_line"):
+            assert by_key[key]["evidence_required"] == "attest", key
+        if key.startswith("credits."):
+            assert by_key[key]["relevant_if"] == ["earned_income_credit_possible"], key
 
 
 # ---------------------------------------------------------------------------
@@ -164,18 +213,43 @@ def test_next_on_empty_db_returns_at_most_eight_grouped_by_section(db_path: Path
         assert result["answered"] == 0
         assert result["tax_year"] == 2025
         assert len(result["pending"]) == 8
-        assert result["remaining"] == 21  # every applicable question; conditional ones are not counted
+        assert result["remaining"] == 24  # every applicable question; conditional ones are not counted
         pending_keys = [item["fact_key"] for item in result["pending"]]
         assert "identity.locality" not in pending_keys
         assert "home_office.office_sqft" not in pending_keys
         # grouped by section in catalog section order, one contiguous run per section
         sections = [item["section"] for item in result["pending"]]
         assert sections == sorted(sections, key=questions.SECTIONS.index)
-        assert [group["section"] for group in result["sections"]] == ["identity", "institutions"]
+        assert [group["section"] for group in result["sections"]] == ["identity", "institutions", "commingling"]
         assert result["sections"][0]["fact_keys"] == pending_keys[:6]
+        # The inventory attestation waits for a recorded source and names the step that unblocks it.
+        assert "institutions.inventory_confirmed" not in pending_keys
+        [blocked] = result["blocked"]
+        assert blocked["fact_key"] == "institutions.inventory_confirmed"
+        assert blocked["unblock_command"].startswith("finance_cli tax sources add --year 2025 --kind ")
         for item in result["pending"]:
             assert {"fact_key", "prompt", "options", "why_it_matters", "reuse"} <= set(item)
             assert "prior_value" not in item
+
+
+def test_inventory_attestation_is_asked_once_a_source_is_recorded(db_path: Path) -> None:
+    with connect(db_path) as conn:
+        only_blocked = tax_intake.next_questions(conn, 2025, section="institutions")
+        assert [item["fact_key"] for item in only_blocked["pending"]] == ["institutions.second_profiles"]
+        report = tax_intake.handle_intake_next(Namespace(year=2025, section=None, limit=None), conn)["cli_report"]
+        assert "unblock: finance_cli tax sources add --year 2025" in report
+        tax_intake.answer_questions(conn, 2025, [_fact("institutions.second_profiles", [])], commit=True, reason="t")
+        waiting = tax_intake.next_questions(conn, 2025, section="institutions")
+        assert waiting["pending"] == [] and waiting["done"] is False and waiting["remaining"] == 1
+        assert waiting["next"] == waiting["blocked"][0]["unblock_command"]
+
+        tax_sources.handle_sources_add(
+            Namespace(year=2025, kind="bank", institution="Harborlight Credit Union", role="business", dry_run=False),
+            conn,
+        )
+        result = tax_intake.next_questions(conn, 2025, section="institutions")
+    assert [item["fact_key"] for item in result["pending"]] == ["institutions.inventory_confirmed"]
+    assert result["blocked"] == []
 
 
 def test_next_cli_report_prints_each_question_with_its_options(db_path: Path) -> None:
@@ -205,6 +279,7 @@ def test_applies_if_gates_home_office_questions_on_method(db_path: Path) -> None
         "home_office.exclusive_use",
         "home_office.office_sqft",
         "home_office.total_sqft",
+        "home_office.expenses",
         "home_office.same_space_as_prior_year",
     }
     with connect(db_path) as conn:
@@ -221,6 +296,7 @@ def test_applies_if_gates_home_office_questions_on_method(db_path: Path) -> None
             "home_office.same_space_as_prior_year",
         } <= keys
         assert "home_office.total_sqft" not in keys
+        assert "home_office.expenses" not in keys
 
         tax_profile.set_fact(conn, 2025, "home_office.method", "actual")
         assert gated <= _pending_keys(conn, 2025)
@@ -239,6 +315,9 @@ def test_applies_if_gates_locality_premiums_and_foreign_detail(db_path: Path) ->
         tax_profile.set_fact(conn, 2025, "health.coverage_type", "employer")
         assert "health.premiums_paid" not in _pending_keys(conn, 2025)
         tax_profile.set_fact(conn, 2025, "health.coverage_type", "marketplace")
+        # Its tie names ledger rows, so it is asked (and counted) once the year's books hold rows.
+        assert "health.premiums_paid" not in _pending_keys(conn, 2025)
+        _seed_txn(conn)
         assert "health.premiums_paid" in _pending_keys(conn, 2025)
 
         tax_profile.set_fact(conn, 2025, "assets.foreign_accounts", False)
@@ -284,6 +363,7 @@ def test_answer_without_commit_writes_nothing_and_returns_canonical_envelope(db_
 
 def test_answer_commit_writes_all_valid_facts_atomically(db_path: Path) -> None:
     with connect(db_path) as conn:
+        _seed_txn(conn)  # the year's books hold rows, so the ledger-tied premium question counts
         data = tax_intake.answer_questions(conn, 2025, FULL_2025, commit=True, reason="intake interview")
         assert data["dry_run"] is False
         assert data["rejected"] == []
@@ -296,7 +376,7 @@ def test_answer_commit_writes_all_valid_facts_atomically(db_path: Path) -> None:
         assert result["done"] is True
         assert result["pending"] == []
         assert result["remaining"] == 0
-        assert result["answered"] == len(questions.QUESTIONS)
+        assert result["answered"] == len(questions.QUESTIONS) - len(NOT_IN_FULL_2025)
 
 
 def test_commit_with_any_rejection_writes_nothing(db_path: Path) -> None:
@@ -308,8 +388,8 @@ def test_commit_with_any_rejection_writes_nothing(db_path: Path) -> None:
     with connect(db_path) as conn:
         data = tax_intake.answer_questions(conn, 2025, facts, commit=True, reason="test")
         assert _profile_rows(conn) == 0
-    assert data["written"] == []
-    assert data["would_change"] == 0
+    assert data["saved"] is False and data["commit_blocked"] is True and data["batch_id"] is None
+    assert [entry["fact_key"] for entry in data["would_write"]] == ["identity.filing_status"]
     assert [entry["fact_key"] for entry in data["rejected"]] == ["identity.state", "health.coverage_type"]
     for entry in data["rejected"]:
         assert entry["reason"]
@@ -390,12 +470,12 @@ def test_premiums_without_tie_or_attestation_is_rejected_with_next_command(db_pa
             conn, 2025, [_fact("health.premiums_paid", {"annual_cents": 960000})], commit=True, reason="test"
         )
         assert _profile_rows(conn) == 0
-    assert data["written"] == []
+    assert data["saved"] is False and data["would_write"] == []
     [rejection] = data["rejected"]
     assert rejection["fact_key"] == "health.premiums_paid"
     assert "ledger tie" in rejection["reason"]
     assert "tax intake answer" in rejection["next_command"]
-    assert "attested" in rejection["next_command"]
+    assert '"tie": {"attested": true}' in rejection["reason"]
 
 
 def test_premiums_accepted_with_attestation_or_real_ledger_tie(db_path: Path) -> None:
@@ -443,6 +523,212 @@ def test_attest_required_questions_reject_unattested_values(db_path: Path) -> No
         assert len(data["would_write"]) == 2
 
 
+def test_attestation_fix_command_resubmits_the_same_answer_as_attested(db_path: Path) -> None:
+    with connect(db_path) as conn:
+        data = tax_intake.answer_questions(conn, 2025, [_fact("business.accounting_method", "cash")])
+        [rejection] = data["rejected"]
+        argv = shlex.split(rejection["next_command"])
+        assert argv[:5] == ["finance_cli", "tax", "intake", "answer", "--year"]
+        facts = json.loads(argv[argv.index("--facts") + 1])
+        assert facts == [{"fact_key": "business.accounting_method", "value": "cash", "status": "attested"}]
+        assert tax_intake.answer_questions(conn, 2025, facts)["rejected"] == []
+
+
+@pytest.mark.parametrize(
+    ("fact", "fragment"),
+    [
+        (_fact("credits.date_of_birth", "04/02/1990", "attested"), "YYYY-MM-DD"),
+        (_fact("credits.date_of_birth", "2026-01-01", "attested"), "on or before 2025-12-31"),
+        (_fact("business.started_or_acquired_year", 2026, "attested"), "from 1900 to 2025"),
+        (_fact("credits.months_main_home_in_us", 13, "attested"), "from 0 to 12"),
+        (_fact("prior_year.carryovers", [], "attested"), "non-empty list"),
+        (_fact("prior_year.carryovers", ["none", "nol"], "attested"), "none must be the only value"),
+        (_fact("prior_year.carryovers", ["charity"], "attested"), "values from none, nol"),
+    ],
+)
+def test_new_answer_types_are_validated(db_path: Path, fact: dict[str, Any], fragment: str) -> None:
+    with connect(db_path) as conn:
+        data = tax_intake.answer_questions(conn, 2025, [fact])
+    [rejection] = data["rejected"]
+    assert fragment in rejection["reason"]
+
+
+def test_explicit_none_answers_are_recorded(db_path: Path) -> None:
+    facts = [
+        _fact("identity.prior_year_folder", " None "),
+        _fact("prior_year.carryovers", ["none"], "attested"),
+        _fact("credits.date_of_birth", "1990-04-02", "attested"),
+    ]
+    with connect(db_path) as conn:
+        data = tax_intake.answer_questions(conn, 2025, facts, commit=True, reason="no prior-year documents")
+        assert data["rejected"] == []
+        assert tax_profile.get_fact(conn, 2025, "identity.prior_year_folder")["value"] == "none"
+        assert tax_profile.get_fact(conn, 2025, "prior_year.carryovers")["value"] == ["none"]
+
+
+def test_schedule_c_answers_are_asked_for_schedule_c_businesses_and_line_j_after_line_i(db_path: Path) -> None:
+    schedule_c = {
+        "business.irs_activity_code",
+        "business.accounting_method",
+        "business.material_participation",
+        "business.started_or_acquired_year",
+        "business.payments_requiring_1099",
+    }
+    with connect(db_path) as conn:
+        assert not (schedule_c | {"business.filed_required_1099s"}) & _pending_keys(conn, 2025)
+        tax_profile.set_fact(conn, 2025, "business.entity_type", "s_corp")
+        assert not schedule_c & _pending_keys(conn, 2025)
+        tax_profile.set_fact(conn, 2025, "business.entity_type", "single_member_llc")
+        assert schedule_c <= _pending_keys(conn, 2025)
+        assert "business.filed_required_1099s" not in _pending_keys(conn, 2025)
+        tax_intake.answer_questions(
+            conn, 2025, [_fact("business.payments_requiring_1099", True, "attested")], commit=True, reason="paid a contractor"
+        )
+        assert "business.filed_required_1099s" in _pending_keys(conn, 2025)
+        report = tax_intake.handle_intake_next(Namespace(year=2025, section="business", limit=None), conn)["cli_report"]
+    assert 'your own statement: answer with "status": "attested"' in report
+
+
+def _freeze(conn, entries: list[dict[str, Any]]) -> None:
+    conn.execute(
+        """
+        INSERT INTO tax_filing_snapshots
+            (id, tax_year, version, ledger_fingerprint, profile_fingerprint, sha256, payload_json,
+             markdown, tables_used_json, blockers_json, frozen)
+        VALUES ('tfs_1', 2025, 1, 'l', 'p', ?, ?, '# md', '[]', '[]', 1)
+        """,
+        ("sha256:" + "0" * 64, json.dumps({"entry_payload": entries})),
+    )
+    conn.commit()
+
+
+def _net_profit(cents: int, *extra: dict[str, Any]) -> list[dict[str, Any]]:
+    return [{"entry_key": "schedule_c.line_31", "kind": "amount", "amount_cents": cents}, *extra]
+
+
+def _credit_keys(conn) -> set[str]:
+    return {key for key in _pending_keys(conn, 2025) if key.startswith("credits.")}
+
+
+EIC_ASKED_FOR_SINGLE = {
+    "credits.date_of_birth",
+    "credits.claimable_as_dependent",
+    "credits.qualifying_child_of_another",
+    "credits.taxpayer_id",
+    "credits.months_main_home_in_us",
+    "credits.months_main_home_in_state",
+    "credits.us_citizen_or_resident_all_year",
+    "credits.foreign_earned_income_exclusion",
+    "credits.eic_qualifying_children",
+    "credits.investment_income_cents",
+    "credits.prior_credit_disallowed",
+}
+
+
+def test_credit_questions_wait_for_a_frozen_return_that_could_carry_the_credit(db_path: Path) -> None:
+    with connect(db_path) as conn:
+        tax_profile.set_fact(conn, 2025, "identity.filing_status", "single")
+        tax_profile.set_fact(conn, 2025, "identity.state", "CA")
+        # No frozen snapshot: the credits section is empty and the screen says why.
+        assert _credit_keys(conn) == set()
+        credits_turn = tax_intake.next_questions(conn, 2025, section="credits")
+        assert (credits_turn["pending"], credits_turn["remaining"], credits_turn["done"]) == ([], 0, True)
+        screen = tax_intake.earned_income_credit_screen(conn, 2025)
+        assert (screen["asked"], screen["reason"], screen["frozen_snapshot_id"], screen["line_31_cents"]) == (False, "neither", None, None)
+        assert screen["basis"] == "no earned income credit entry and no Schedule C line 31 (no frozen snapshot yet)"
+
+        _freeze(conn, _net_profit(580_700))
+        screen = tax_intake.earned_income_credit_screen(conn, 2025)
+        assert screen == {
+            "asked": True,
+            "reason": "profit_and_agi_under_ceiling",
+            "basis": (
+                "Schedule C line 31 is $5,807.00 (above $0); no AGI is read back yet, and the screening proxy for AGI "
+                "(line 31) is $5,807.00, under the $75,000.00 screening ceiling"
+            ),
+            "credit_entry_keys": [],
+            "frozen_snapshot_id": "tfs_1",
+            "readback_sha256": None,
+            "line_31_cents": 580_700,
+            "agi_cents": None,
+            "agi_source": None,
+            "screened_cents": 580_700,
+            "screened_as": "line_31_proxy",
+            "ceiling_cents": 7_500_000,
+        }
+        assert _credit_keys(conn) == EIC_ASKED_FOR_SINGLE
+        # filing status is reused, never asked again; spouse and separated-spouse questions follow it
+        tax_profile.set_fact(conn, 2025, "identity.filing_status", "mfj")
+        assert _credit_keys(conn) == EIC_ASKED_FOR_SINGLE | {"credits.spouse_date_of_birth"}
+        tax_profile.set_fact(conn, 2025, "identity.filing_status", "mfs")
+        assert _credit_keys(conn) == EIC_ASKED_FOR_SINGLE | {"credits.separated_spouse_rule"}
+
+        # The software's AGI, once read back, decides the screen over the frozen net profit.
+        conn.execute(
+            "INSERT INTO ledger_batches (id, op, reason, selector_json, plan_hash) VALUES ('b1', 'tax.entry.verify', 'r', ?, 'h')",
+            (json.dumps({"year": 2025, "software_values": {"agi": 9_100_000}}),),
+        )
+        conn.commit()
+        assert _credit_keys(conn) == set()
+        screen = tax_intake.earned_income_credit_screen(conn, 2025)
+        assert (screen["reason"], screen["agi_source"], screen["agi_cents"]) == ("neither", "readback", 9_100_000)
+        assert "AGI read back from the software is $91,000.00, at or above the $75,000.00 screening ceiling" in screen["basis"]
+
+
+@pytest.mark.parametrize(
+    ("entries", "reason"),
+    [
+        (_net_profit(-50_000), "neither"),
+        (_net_profit(9_000_000), "neither"),
+        (_net_profit(9_000_000, {"entry_key": "election.eic.claim", "kind": "election", "choice": "yes"}), "eic_entry_found"),
+    ],
+)
+def test_credit_screen_follows_profit_ceiling_and_credit_entries(db_path: Path, entries: list[dict[str, Any]], reason: str) -> None:
+    with connect(db_path) as conn:
+        _freeze(conn, entries)
+        screen = tax_intake.earned_income_credit_screen(conn, 2025)
+        assert screen["reason"] == reason
+        assert bool(_credit_keys(conn)) is screen["asked"] is (reason != "neither")
+
+
+def test_review_facts_show_who_answered_when_and_never_claim_verification(db_path: Path) -> None:
+    with connect(db_path) as conn:
+        _freeze(conn, _net_profit(580_700))
+        tax_intake.answer_questions(
+            conn,
+            2025,
+            [
+                _fact("identity.filing_status", "single"),
+                _fact("credits.date_of_birth", "1990-04-02", "attested"),
+                _fact("business.entity_type", "sole_prop"),
+                _fact("business.started_or_acquired_year", 2025, "attested"),
+            ],
+            commit=True,
+            reason="intake",
+        )
+        data = tax_intake.review_facts(conn, 2025)
+    rows = {row["fact_key"]: row for row in data["facts"]}
+    assert "not verification" in data["statement"]
+    assert all(row["verified"] is False for row in rows.values())
+    birth = rows["credits.date_of_birth"]
+    assert (birth["status"], birth["given_by"], birth["review_checks"], birth["note"]) == ("attested", "user", ["A2"], "age 35 on 2025-12-31")
+    assert birth["given_at"]
+    assert rows["identity.filing_status"]["status"] == "asserted"
+    assert rows["business.started_or_acquired_year"]["note"] == "line H checked for 2025"
+    unanswered = rows["credits.taxpayer_id"]
+    assert unanswered["status"] == "unanswered"
+    assert unanswered["ask_command"] == "finance_cli tax intake next --year 2025 --section credits"
+    lines = "\n".join(tax_intake.review_fact_lines(data))
+    assert (
+        "  A2 earned income credit questions: asked (reason: profit_and_agi_under_ceiling): Schedule C line 31 is $5,807.00"
+        in lines
+    )
+    assert "1 of 10 answered; ask: finance_cli tax intake next --year 2025 --section credits" in lines
+    assert '  A2 credits.date_of_birth = "1990-04-02" (age 35 on 2025-12-31); attested by user at ' in lines
+    assert "  A2 credits.taxpayer_id: not answered; ask: finance_cli tax intake next --year 2025 --section credits" in lines
+    assert "  A8 business.accounting_method [Schedule C line F]: not answered" in lines
+
+
 def test_preview_with_rejection_reports_partial_error_through_handler(db_path: Path) -> None:
     args = Namespace(
         year=2025,
@@ -457,6 +743,22 @@ def test_preview_with_rejection_reports_partial_error_through_handler(db_path: P
     assert result["data"]["dry_run"] is True
     assert result["data"]["rejected"][0]["fact_key"] == "health.premiums_paid"
     assert result["data"]["rejected"][0]["next_command"]
+
+
+def test_commit_with_rejection_is_not_saved_and_reports_each_fact(db_path: Path) -> None:
+    facts = [_fact("identity.filing_status", "single"), _fact("identity.state", 5)]
+    args = Namespace(year=2025, facts=json.dumps(facts), commit=True, reason="intake")
+    with connect(db_path) as conn:
+        result = tax_intake.handle_intake_answer(args, conn)
+        assert _profile_rows(conn) == 0
+    assert result["status"] == "not_saved"
+    assert result["summary"]["written"] == 0 and result["summary"]["rejected"] == 1
+    report = result["cli_report"]
+    assert "not saved. 1 of 2 fact(s) rejected" in report
+    assert "none of the 1 valid fact(s) were written" in report
+    assert "- identity.state: " in report and "expects a text value" in report
+    assert "    fix: finance_cli tax intake next --year 2025" in report
+    assert "committed" not in report
 
 
 # ---------------------------------------------------------------------------
@@ -504,10 +806,15 @@ def test_next_after_rollover_returns_only_reconfirm_and_volatile_deltas(db_path:
     with connect(db_path) as conn:
         tax_intake.answer_questions(conn, 2025, FULL_2025, commit=True, reason="seed")
         tax_intake.rollover_intake(conn, 2025, 2026, commit=True, reason="new year")
+        _seed_txn(conn)
+        conn.execute("UPDATE transactions SET date = '2026-01-05' WHERE id = 't1'")  # 2026 books hold rows
 
         pending = _all_pending(conn, 2026)
         pending_keys = {item["fact_key"] for item in pending}
-        assert pending_keys == RECONFIRM_KEYS | VOLATILE_KEYS
+        # 2026 has no recorded source yet, so the inventory attestation waits rather than being asked.
+        assert pending_keys == (RECONFIRM_KEYS | VOLATILE_KEYS) - {"institutions.inventory_confirmed"}
+        blocked = tax_intake.next_questions(conn, 2026, section="institutions")["blocked"]
+        assert [item["fact_key"] for item in blocked] == ["institutions.inventory_confirmed"]
         assert not pending_keys & STICKY_KEYS
         for item in pending:
             if item["fact_key"] in RECONFIRM_KEYS:
@@ -791,7 +1098,7 @@ def test_handle_intake_next_shapes_the_result(db_path: Path) -> None:
         result = tax_intake.handle_intake_next(Namespace(year=2025, section=None, limit=None), conn)
     assert result["data"]["done"] is False
     assert len(result["data"]["pending"]) <= 8
-    assert result["summary"]["remaining"] == 21
+    assert result["summary"]["remaining"] == 24
     assert "TY2025" in result["cli_report"]
 
 
@@ -834,6 +1141,20 @@ def test_handle_intake_answer_rejects_malformed_json(db_path: Path) -> None:
     with connect(db_path) as conn, pytest.raises(ValidationError) as excinfo:
         tax_intake.handle_intake_answer(Namespace(year=2025, facts="[{oops", commit=False, reason=None), conn)
     assert excinfo.value.error_code == "invalid_json"
+
+
+def test_handle_intake_answer_names_an_unfilled_placeholder_instead_of_a_json_column(db_path: Path) -> None:
+    printed = '[{"fact_key":"payments.estimated_payments_made","value":<true|false>,"status":"attested"}]'
+    with connect(db_path) as conn, pytest.raises(ValidationError) as excinfo:
+        tax_intake.handle_intake_answer(Namespace(year=2025, facts=printed, commit=True, reason="no payments"), conn)
+    error = excinfo.value
+    assert error.error_code == "placeholder_text"
+    assert error.user_message == (
+        "--facts payments.estimated_payments_made value '<true|false>' is the placeholder from a printed command; "
+        "replace it with the user's own answer (true or false)."
+    )
+    assert error.context == {"flag": "--facts", "fact_key": "payments.estimated_payments_made", "field": "value"}
+    assert "column" not in str(error)
 
 
 @pytest.mark.parametrize("commit", [False, True])
@@ -1085,3 +1406,75 @@ def test_intake_answer_accepts_facts_file_path(db_path: Path, tmp_path: Path) ->
         result = args.func(args, conn)
         assert result["data"]["dry_run"] is False
         assert tax_profile.get_fact(conn, 2025, "identity.state")["value"] == "NY"
+
+
+def test_actual_method_home_office_expenses_are_asked_shaped_and_checked_at_preview(db_path: Path, capsys) -> None:
+    from finance_cli.__main__ import main
+
+    def answer(value: Any, *commit: str) -> tuple[int, str]:
+        facts = json.dumps([{"fact_key": "home_office.expenses", "value": value}])
+        code = main(["tax", "intake", "answer", "--year", "2025", "--facts", facts, *commit, "--format", "cli"])
+        output = capsys.readouterr()
+        return code, output.out + output.err
+
+    method = json.dumps([{"fact_key": "home_office.method", "value": "actual"}])
+    assert main(["tax", "intake", "answer", "--year", "2025", "--facts", method, "--commit", "--reason", "actual",
+                 "--format", "cli"]) == 0
+    capsys.readouterr()
+    assert main(["tax", "intake", "next", "--year", "2025", "--section", "home_office", "--format", "cli"]) == 0
+    assert f"value: {tax_profile.HOME_OFFICE_EXPENSES_SHAPE}" in capsys.readouterr().out
+
+    code, report = answer({"rent_cents": 3_180_000})
+    assert code == 1
+    assert ("home_office.expenses.rent_cents must be a standard expense with nonnegative integer direct_cents and "
+            f"indirect_cents. The value is {tax_profile.HOME_OFFICE_EXPENSES_SHAPE}.") in report
+    assert main(["tax", "profile", "set", "--year", "2025", "--fact-key", "home_office.expenses",
+                 "--value", '{"rent_cents": 3180000}', "--format", "cli"]) == 1
+    capsys.readouterr()
+
+    next_line = next(line for line in report.splitlines() if line.startswith("Next: ")).removeprefix("Next: ")
+    expenses = {"rent": {"direct_cents": 0, "indirect_cents": 3_180_000}}
+    filled = next_line.replace("<EXPENSES_JSON>", json.dumps(expenses)).replace("<reason>", "'2025 rent'")
+    assert main([*shlex.split(filled)[1:], "--format", "cli"]) == 0
+    capsys.readouterr()
+    with connect(db_path) as conn:
+        assert tax_profile.get_fact(conn, 2025, "home_office.expenses")["value"] == expenses
+
+
+def test_profile_set_help_shows_the_shape_of_object_facts(capsys) -> None:
+    from finance_cli.__main__ import main
+
+    with pytest.raises(SystemExit):
+        main(["tax", "profile", "set", "--help"])
+    assert f"  home_office.expenses: {tax_profile.HOME_OFFICE_EXPENSES_SHAPE}" in capsys.readouterr().out
+
+
+def test_health_premium_question_shows_its_value_shape(db_path: Path) -> None:
+    with connect(db_path) as conn:
+        tax_profile.set_fact(conn, 2025, "health.coverage_type", "marketplace", source="user")
+        _seed_txn(conn)
+        report = tax_intake.handle_intake_next(Namespace(year=2025, section="health", limit=None), conn)["cli_report"]
+    assert "- health.premiums_paid (object):" in report
+    assert ('    value: {"annual_cents": <PREMIUMS_PAID_CENTS>, "tie": {"txn_ids": ["<PREMIUM_TXN_ID>", ...]}}; with no '
+            'premium payment in the ledger, "tie": {"attested": true} is the user\'s statement') in report
+
+
+@pytest.mark.parametrize("argv", [
+    ["--fact-key", "business.naics", "--value", "541511"],
+    ["business.naics", "541511"],
+    ["--fact-key", "home_office.expenses", "--value", '{"rent": {"direct_cents": 0, "indirect_cents": 3180000}}'],
+])
+def test_profile_set_preview_next_repeats_the_command_as_run_with_its_value(db_path: Path, capsys, argv) -> None:
+    from finance_cli.__main__ import main
+
+    assert main(["tax", "profile", "set", "--year", "2025", *argv, "--format", "cli"]) == 0
+    report = capsys.readouterr().out
+    next_command = report.split("Next: ", 1)[1].strip()
+    assert next_command == shlex.join(["finance_cli", "tax", "profile", "set", "--year", "2025", *argv]) + (
+        " --commit --reason <reason>")
+    assert main([*shlex.split(next_command.replace("<reason>", "'from the user'"))[1:], "--format", "cli"]) == 0
+    capsys.readouterr()
+    key = argv[1] if argv[0] == "--fact-key" else argv[0]
+    expected = json.loads(argv[-1]) if argv[-1].startswith("{") else "541511"
+    with connect(db_path) as conn:
+        assert tax_profile.get_fact(conn, 2025, key)["value"] == expected

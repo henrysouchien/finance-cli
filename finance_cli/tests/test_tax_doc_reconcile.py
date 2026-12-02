@@ -304,7 +304,7 @@ def test_interest_and_misc_income_reconcile(db_path: Path, tmp_path: Path, doc_t
         assert (box["document_cents"], box["ledger_cents"], box["delta_cents"], box["status"]) == (2500, 2500, 0, "tie")
 
 
-def test_unlinked_zero_box_is_not_a_false_tie(db_path: Path, tmp_path: Path) -> None:
+def test_unlinked_zero_box_reconciles_to_zero_and_nonzero_stays_unexplained(db_path: Path, tmp_path: Path) -> None:
     text = "Interest income 0.00"
     with connect(db_path) as conn:
         account = _account(conn)
@@ -312,10 +312,37 @@ def test_unlinked_zero_box_is_not_a_false_tie(db_path: Path, tmp_path: Path) -> 
         document = _import(conn, _write_pdf(tmp_path / "unlinked.pdf", [text]), _payload(
             doc_type="1099-INT", boxes=[{"code": "1", "value_cents": 0, "page": 1, "text": text}],
         ))["document"]
-        box = _boxes(_run_command(conn, ["reconcile", "--year", str(YEAR)]), document["id"])["1"]
-        assert box["status"] == "unexplained"
-        assert box["ledger_cents"] is None and box["delta_cents"] is None
+        result = _run_command(conn, ["reconcile", "--year", str(YEAR)])
+        box = _boxes(result, document["id"])["1"]
+        assert box["status"] == "tie"
+        assert box["ledger_cents"] is None and box["delta_cents"] == 0
         assert box["candidate_rows"] == []
+
+        nonzero_text = "Interest income 25.00"
+        nonzero = _import(conn, _write_pdf(tmp_path / "unlinked-nonzero.pdf", [nonzero_text]), _payload(
+            doc_type="1099-INT", issuer_key="second-bank",
+            boxes=[{"code": "1", "value_cents": 2500, "page": 1, "text": nonzero_text}],
+        ), issuer_key="second-bank")["document"]
+        box = _boxes(_run_command(conn, ["reconcile", "--year", str(YEAR)]), nonzero["id"])["1"]
+        assert box["status"] == "unexplained" and box["delta_cents"] is None
+
+
+def test_reconcile_reports_every_box_including_uncompared_withholding(db_path: Path, tmp_path: Path) -> None:
+    interest, withheld = "Interest income 25.00", "Federal income tax withheld 4.00"
+    with connect(db_path) as conn:
+        account = _account(conn)
+        _transaction(conn, "interest", account, 2500, source_category="Interest Income")
+        document = _import(conn, _write_pdf(tmp_path / "int.pdf", [f"{interest}\n{withheld}"]), _payload(
+            doc_type="1099-INT", boxes=[{"code": "1", "value_cents": 2500, "page": 1, "text": interest},
+                                        {"code": "4", "value_cents": 400, "page": 1, "text": withheld}],
+        ), account_id=account)["document"]
+        result = _run_command(conn, ["reconcile", "--year", str(YEAR)])
+        boxes = _boxes(result, document["id"])
+        assert boxes["1"]["status"] == "tie"
+        assert boxes["4"]["status"] == "not_compared" and boxes["4"]["document_cents"] == 400
+        assert boxes["4"]["reason"] == "no ledger figure for this box"
+        assert result["summary"]["not_compared"] == 1
+        assert "box 4" in result["cli_report"] and "not compared: no ledger figure for this box" in result["cli_report"]
 
 
 def test_composite_prefixed_boxes_keep_income_types_separate(db_path: Path, tmp_path: Path) -> None:
@@ -351,12 +378,30 @@ def test_1099b_crossfoots_without_ledger_reconciliation(db_path: Path, tmp_path:
         before = _snapshot(conn)
         result = _reconciled(_run_command(conn, ["reconcile", "--year", str(YEAR)]), document["id"])
         assert result["doc_type"] == "1099-B"
-        assert result["boxes"] == []
+        assert {box["status"] for box in result["boxes"]} == {"not_compared"}
+        assert len(result["boxes"]) == 3
         crossfoots = [check for check in result["crossfoot_checks"] if check["code"] == "category_totals"]
         assert len(crossfoots) == 3
         assert all(check["passed"] for check in crossfoots) is (gain == 2000)
         assert not any(check["code"] == "ledger_reconcile" for check in taxdocs.get_document(conn, document["id"])["checks"])
         assert _snapshot(conn) == before
+
+        # The source that sends the 1099-B is reconciled by the passing cross-foot (the form has no ledger side);
+        # a failing cross-foot leaves the copy unverified, and the step is verifying it.
+        from argparse import Namespace
+
+        from finance_cli import tax_sources
+
+        _source(conn, "broker-1099b", "Test Broker", "other", account_id=account)
+        conn.execute("UPDATE tax_sources SET expected_json = ? WHERE id = 'broker-1099b'",
+                     (json.dumps({"statements": "none", "forms": ["1099-B"]}),))
+        conn.commit()
+        row = tax_sources.handle_sources_status(Namespace(year=YEAR), conn)["data"]["sources"][0]
+    if gain == 2000:
+        assert row["expected_forms"] == {"1099-B": "reconciled"} and row["acquired_cells"] == []
+    else:
+        assert row["expected_forms"] == {"1099-B": "acquired"}
+        assert [cell["next"] for cell in row["acquired_cells"]] == [f"finance_cli tax doc verify --id {document['id']}"]
 
 
 def test_expected_matrix(db_path: Path, tmp_path: Path) -> None:
@@ -389,8 +434,10 @@ def test_expected_matrix(db_path: Path, tmp_path: Path) -> None:
             assert broker[doc_type]["condition"] == fact
             assert broker[doc_type]["question"]
             assert broker[doc_type]["fetch_recipe"] and broker[doc_type]["corrected_check_after"]
-        bank = next(row for row in rows if row["source_id"] == "bank-source" and row["doc_type"] == "1099-INT")
-        assert bank["status"] == "missing" and bank["document_ids"] == []
+        # A bank's 1099-INT needs a reason in the books (interest on a linked account); this bank has none.
+        assert not any(row["source_id"] == "bank-source" for row in rows)
+        not_expected = _run_command(conn, ["expected", "--year", str(YEAR)])["data"]["not_expected"]
+        assert [(row["source_id"], row["doc_type"]) for row in not_expected] == [("bank-source", "1099-INT")]
         processor = next(row for row in rows if row["issuer_key"] == "stripe" and row["doc_type"] == "1099-K")
         assert processor["status"] == "attested" and processor["document_ids"] == [attested["id"]]
         assert _snapshot(conn) == before
@@ -411,6 +458,41 @@ def test_expected_conditions_true_missing_false_omitted_and_year_scoped(db_path:
         assert rows["8949-worksheet"]["status"] == "missing"
         assert "1256-worksheet" not in rows and "fx-worksheet" not in rows
         assert _snapshot(conn) == before
+
+
+def test_forms_a_source_declares_are_expected_under_its_issuer_key(db_path: Path) -> None:
+    with connect(db_path) as conn:
+        _source(conn, "client-source", "Corvid Analytics", "other")
+        _source(conn, "bank-source", "Ironwood Bank", "bank", account_id=_account(conn, "checking"))
+        conn.execute("UPDATE tax_sources SET expected_json = ? WHERE id = 'client-source'",
+                     (json.dumps({"statements": "none", "forms": ["1099-NEC"]}),))
+        # The user expects the bank's 1099-INT although the books show no interest.
+        conn.execute("UPDATE tax_sources SET expected_json = ? WHERE id = 'bank-source'",
+                     (json.dumps({"forms": ["1099-INT"]}),))
+        conn.commit()
+        result = _run_command(conn, ["expected", "--year", str(YEAR)])
+    rows = {(row["source_id"], row["doc_type"]): row for row in result["data"]["expectations"]}
+    assert rows[("client-source", "1099-NEC")]["issuer_key"] == "corvid-analytics"
+    assert rows[("client-source", "1099-NEC")]["status"] == "missing"
+    assert rows[("bank-source", "1099-INT")]["status"] == "missing"
+    assert result["data"]["not_expected"] == []
+    report = result["cli_report"].splitlines()
+    assert "corvid-analytics 1099-NEC: missing — Expected 1099-NEC from corvid-analytics is missing." in report
+
+
+def test_each_expectation_of_one_issuer_names_its_source_or_account(db_path: Path) -> None:
+    with connect(db_path) as conn:
+        for source_id, label in (("checking-source", "checking 2207"), ("savings-source", "savings 8854")):
+            conn.execute("INSERT INTO tax_sources (id, tax_year, institution_name, profile_label, kind) "
+                         "VALUES (?, ?, 'Ironwood Coast Bank', ?, 'bank')", (source_id, YEAR, label))
+        conn.commit()
+        report = _run_command(conn, ["expected", "--year", str(YEAR)])["cli_report"].splitlines()
+    # Two sources share the issuer key; before any account is linked, each line names its source.
+    tail = "is not expected (the books show $0.00 of interest income, the reporting threshold is $10.00)."
+    assert report[report.index("Not expected (the books give no reason for the form):") + 1:][:2] == [
+        f"  1099-INT from ironwood-coast-bank for Ironwood Coast Bank [checking 2207] {tail}",
+        f"  1099-INT from ironwood-coast-bank for Ironwood Coast Bank [savings 8854] {tail}",
+    ]
 
 
 def test_expectation_add_preview_then_settings_only_single_batch_commit(db_path: Path) -> None:
@@ -775,3 +857,297 @@ def test_explicit_year_preview_next_preserves_year_without_explanation(
         assert data["dry_run"] is True and data["would_change"] == 0
         assert data["next"] == f"finance_cli tax doc {' '.join(command)} --year {YEAR} --commit"
         assert _snapshot(conn) == before
+
+
+def test_expected_when_empty_names_the_command_that_fills_it(db_path: Path) -> None:
+    with connect() as conn:
+        empty = _run_command(conn, ["expected", "--year", str(YEAR)])
+        assert empty["data"]["expectations"] == []
+        assert empty["data"]["next"].startswith(f"finance_cli tax sources add --year {YEAR} --kind ")
+        assert f"Next: {empty['data']['next']}" in empty["cli_report"]
+
+        _source(conn, "src-card", "Pelican Card", "card")
+        no_forms = _run_command(conn, ["expected", "--year", str(YEAR)])
+    assert no_forms["data"]["expectations"] == []
+    assert no_forms["data"]["next"].startswith(f"finance_cli tax doc expectations add --year {YEAR} --issuer-key ")
+    assert f"Next: {no_forms['data']['next']}" in no_forms["cli_report"]
+
+
+def _deposit(conn, transaction_id: str, account_id: str, description: str, amount_cents: int, date: str, category: str | None) -> None:
+    conn.execute(
+        "INSERT INTO transactions (id, account_id, date, description, amount_cents, category_id, use_type, source, is_active, is_payment) "
+        "VALUES (?, ?, ?, ?, ?, ?, 'Business', 'manual', 1, 0)",
+        (transaction_id, account_id, date, description, amount_cents, category and _category(conn, category)),
+    )
+    conn.commit()
+
+
+def test_1099_k_and_nec_compare_with_the_payers_business_income(db_path: Path, tmp_path: Path) -> None:
+    gross, january, february, nec = ("Gross amount 30.00", "January 10.00", "February 20.00", "Nonemployee compensation 50.00")
+    with connect(db_path) as conn:
+        account = _account(conn, "checking")
+        _deposit(conn, "k-jan", account, "TALLYHO PAYMENTS PAYOUT", 1000, "2025-01-07", "Income: Business")
+        _deposit(conn, "k-feb", account, "TALLYHO PAYMENTS PAYOUT", 2000, "2025-02-07", None)
+        _deposit(conn, "nec-1", account, "BRIGHTWATER EVENTS LLC ACH PMT", 5000, "2025-03-05", "Income: Business")
+        _deposit(conn, "zelle", account, "ZELLE FROM A CLIENT INV 7", 700, "2025-01-09", "Income: Business")
+        k_form = _import(conn, _write_pdf(tmp_path / "k.pdf", [f"{gross}\n{january}\n{february}"]), _payload(
+            doc_type="1099-K", issuer_key="tallyho-payments", issuer_name="Tallyho Payments, Inc.",
+            boxes=[{"code": "1a", "value_cents": 3000, "page": 1, "text": gross},
+                   {"code": "5a", "value_cents": 1000, "page": 1, "text": january},
+                   {"code": "5b", "value_cents": 2000, "page": 1, "text": february}],
+        ), issuer_key="tallyho-payments", account_id=account)["document"]
+        nec_form = _import(conn, _write_pdf(tmp_path / "nec.pdf", [nec]), _payload(
+            doc_type="1099-NEC", issuer_key="brightwater-events-llc", issuer_name="Brightwater Events LLC",
+            boxes=[{"code": "1", "value_cents": 5000, "page": 1, "text": nec}],
+        ), issuer_key="brightwater-events-llc", account_id=account)["document"]
+
+        result = _run_command(conn, ["reconcile", "--year", str(YEAR)])
+        k_boxes, nec_boxes = _boxes(result, k_form["id"]), _boxes(result, nec_form["id"])
+        assert (nec_boxes["1"]["ledger_cents"], nec_boxes["1"]["status"]) == (5000, "tie")
+        assert (k_boxes["5a"]["ledger_cents"], k_boxes["5a"]["status"]) == (1000, "tie")
+        assert (k_boxes["1a"]["ledger_cents"], k_boxes["1a"]["delta_cents"], k_boxes["1a"]["status"]) == (1000, 2000, "unexplained")
+        assert [(row["id"], row["matched"]) for row in k_boxes["1a"]["candidate_rows"]] == [("k-jan", True), ("k-feb", False)]
+        assert "    not business income 2025-02-07  TALLYHO PAYMENTS PAYOUT  $20.00  uncategorized  k-feb" in result["cli_report"]
+        assert (f"  Or explain the difference: finance_cli tax doc reconcile --year {YEAR} --doc {k_form['id']} "
+                "--explain '1a=<why the ledger differs>' --commit --reason '<reason>'") in result["cli_report"]
+
+        conn.execute("UPDATE transactions SET category_id = ? WHERE id = 'k-feb'", (_category(conn, "Income: Business"),))
+        conn.commit()
+        result = _run_command(conn, ["reconcile", "--year", str(YEAR)])
+        assert {box["status"] for box in _boxes(result, k_form["id"]).values()} == {"tie"}
+        assert "Next" not in result["cli_report"]
+
+
+def test_a_deposit_naming_its_payer_in_short_counts_only_for_that_payer(db_path: Path, tmp_path: Path) -> None:
+    # TaxPass7: the ACH reads "TAMARACK HEALTH SYS AP PAYMENT" for "Tamarack Health Systems". A second payer that shares
+    # its first word keeps its own deposits; a mobile check deposit names nobody and still needs `txn evidence add`.
+    health_text, holdings_text = "Nonemployee compensation 85.00", "Nonemployee compensation 30.00"
+    with connect(db_path) as conn:
+        account = _account(conn, "checking")
+        _deposit(conn, "ach", account, "TAMARACK HEALTH SYS AP PAYMENT", 8500, "2025-04-25", "Income: Business")
+        _deposit(conn, "other", account, "TAMARACK HOLDINGS ACH", 3000, "2025-05-02", "Income: Business")
+        _deposit(conn, "check", account, "MOBILE CHECK DEPOSIT REF 0211", 1000, "2025-02-18", "Income: Business")
+        health = _import(conn, _write_pdf(tmp_path / "health.pdf", [health_text]), _payload(
+            doc_type="1099-NEC", issuer_key="tamarack-health-systems", issuer_name="Tamarack Health Systems",
+            boxes=[{"code": "1", "value_cents": 8500, "page": 1, "text": health_text}],
+        ), issuer_key="tamarack-health-systems", account_id=account)["document"]
+        holdings = _import(conn, _write_pdf(tmp_path / "holdings.pdf", [holdings_text]), _payload(
+            doc_type="1099-NEC", issuer_key="tamarack-holdings-llc", issuer_name="Tamarack Holdings LLC",
+            boxes=[{"code": "1", "value_cents": 3000, "page": 1, "text": holdings_text}],
+        ), issuer_key="tamarack-holdings-llc", account_id=account)["document"]
+
+        result = _run_command(conn, ["reconcile", "--year", str(YEAR)])
+    health_box, holdings_box = _boxes(result, health["id"])["1"], _boxes(result, holdings["id"])["1"]
+    assert (health_box["ledger_cents"], health_box["status"]) == (8500, "tie")
+    assert (holdings_box["ledger_cents"], holdings_box["status"]) == (3000, "tie")
+    assert [row["id"] for row in health_box["candidate_rows"] if row["matched"]] == ["ach"]
+    assert [row["id"] for row in holdings_box["candidate_rows"] if row["matched"]] == ["other"]
+
+
+def test_a_client_form_cell_follows_its_document_with_one_missing_blocker(db_path: Path, tmp_path: Path) -> None:
+    from argparse import Namespace
+
+    from finance_cli import tax_readiness, tax_sources
+
+    nec = "Nonemployee compensation 50.00"
+    with connect(db_path) as conn:
+        account = _account(conn, "checking")
+        _deposit(conn, "nec-1", account, "BRIGHTWATER EVENTS LLC ACH PMT", 5000, "2025-03-05", None)
+        _source(conn, "client", "Brightwater Events LLC", "other")
+        conn.execute("UPDATE tax_sources SET expected_json = ? WHERE id = 'client'",
+                     (json.dumps({"statements": "none", "forms": ["1099-NEC"]}),))
+        conn.commit()
+
+        def client() -> tuple[dict, dict]:
+            status = tax_sources.handle_sources_status(Namespace(year=YEAR), conn)
+            return status, next(source for source in status["data"]["sources"] if source["id"] == "client")
+
+        # Missing: the source's form cell is unknown and readiness reports it once, as the documents' blocker.
+        assert client()[1]["expected_forms"] == {"1099-NEC": "unknown"}
+        blockers = [row for row in tax_readiness.aggregate_readiness(conn, YEAR)["blockers"]
+                    if row["kind"] in {"missing_expected_document", "source_cell_unknown"}]
+        assert [(row["kind"], row["detail"]) for row in blockers] == [
+            ("missing_expected_document", "Expected 1099-NEC from brightwater-events-llc is missing."),
+        ]
+
+        # The form is on file (the manifest recorded it): the cell and the documents name the same import step,
+        # and readiness still reports the form once.
+        tax_sources.mark_source_evidence(conn, source_id="client", period=str(YEAR), state="acquired",
+                                         evidence_kind="tax_form", form="1099-NEC", reason="fixture", commit=True)
+        status, row = client()
+        import_step = (f"finance_cli tax doc import --file '<the form PDF>' --year {YEAR} --issuer-key "
+                       "brightwater-events-llc --type 1099-NEC --payload '<extraction payload JSON file>'")
+        assert row["acquired_cells"] == [{
+            "family": "form", "period": "1099-NEC", "state": "acquired",
+            "detail": "form on file, not imported yet; import it with its extraction payload",
+            "next": import_step,
+        }]
+        assert f"  Import it: {import_step}" in _run_command(conn, ["expected", "--year", str(YEAR)])["cli_report"]
+        blockers = [row for row in tax_readiness.aggregate_readiness(conn, YEAR)["blockers"]
+                    if row["kind"] in {"missing_expected_document", "source_cell_unknown"}]
+        assert [(row["kind"], row["detail"]) for row in blockers] == [
+            ("missing_expected_document", "Expected 1099-NEC from brightwater-events-llc is on file but not imported."),
+        ]
+
+        # Imported, but the payer's deposit is not business income yet: the step is tax doc reconcile.
+        form = _import(conn, _write_pdf(tmp_path / "nec.pdf", [nec]), _payload(
+            doc_type="1099-NEC", issuer_key="brightwater-events-llc", issuer_name="Brightwater Events LLC",
+            boxes=[{"code": "1", "value_cents": 5000, "page": 1, "text": nec}],
+        ), issuer_key="brightwater-events-llc", account_id=account)["document"]
+        status, row = client()
+        step = f"finance_cli tax doc reconcile --year {YEAR} --doc {form['id']}"
+        assert row["expected_forms"] == {"1099-NEC": "acquired"}
+        assert [cell["next"] for cell in row["acquired_cells"]] == [step]
+        assert status["cli_report"].splitlines()[-2:] == [
+            "    1099-NEC: acquired (imported, not yet tied to the books; tie or explain each income box)",
+            f"      Next: {step}",
+        ]
+
+        # Once tax doc reconcile ties the form, the source's cell is reconciled without a manual mark.
+        conn.execute("UPDATE transactions SET category_id = ? WHERE id = 'nec-1'", (_category(conn, "Income: Business"),))
+        conn.commit()
+        status, row = client()
+    assert row["expected_forms"] == {"1099-NEC": "reconciled"}
+    assert row["rollup"] == "complete_verified" and row["acquired_cells"] == []
+
+
+def test_interest_income_category_is_seeded_and_ties_a_1099_int(db_path: Path, tmp_path: Path) -> None:
+    from finance_cli.category_seed import seed_canonical_categories
+    from finance_cli.db import initialize_database
+
+    text = "Interest income 30.00"
+    with connect(db_path) as conn:
+        seed_canonical_categories(conn, dry_run=False)
+        assert conn.execute("SELECT is_income FROM categories WHERE name = 'Income: Interest'").fetchone()[0] == 1
+        # A ledger seeded before the category existed gets it from migration 119.
+        conn.execute("DELETE FROM categories WHERE name = 'Income: Interest'")
+        conn.execute("DELETE FROM schema_version WHERE version = 119")
+        conn.commit()
+    initialize_database(db_path)
+    with connect(db_path) as conn:
+        interest = conn.execute(
+            "SELECT c.id, c.is_income, p.name AS parent FROM categories c JOIN categories p ON p.id = c.parent_id "
+            "WHERE c.name = 'Income: Interest'"
+        ).fetchone()
+        assert (interest["is_income"], interest["parent"]) == (1, "Income")
+        account = _account(conn, "savings")
+        _transaction(conn, "int-jan", account, 1000, date="2025-01-31", category_id=_category(conn, "Income: Other"))
+        _transaction(conn, "int-feb", account, 2000, date="2025-02-28", category_id=_category(conn, "Income: Other"))
+        conn.execute("UPDATE transactions SET description = 'INTEREST PAID' WHERE id IN ('int-jan', 'int-feb')")
+        conn.commit()
+        document = _import(conn, _write_pdf(tmp_path / "int.pdf", [text]), _payload(
+            doc_type="1099-INT", boxes=[{"code": "1", "value_cents": 3000, "page": 1, "text": text}],
+        ), account_id=account)["document"]
+
+        result = _run_command(conn, ["reconcile", "--year", str(YEAR)])
+        assert _boxes(result, document["id"])["1"]["status"] == "unexplained"
+        assert "    other category      2025-01-31  INTEREST PAID  $10.00  Income: Other  int-jan" in result["cli_report"]
+        assert ("  Next, to count the interest rows: finance_cli txn categorize --bulk --ids int-jan,int-feb "
+                "--category 'Income: Interest'") in result["cli_report"]
+
+        conn.execute("UPDATE transactions SET category_id = ? WHERE id IN ('int-jan', 'int-feb')", (interest["id"],))
+        conn.commit()
+        box = _boxes(_run_command(conn, ["reconcile", "--year", str(YEAR)]), document["id"])["1"]
+        assert (box["ledger_cents"], box["status"]) == (3000, "tie")
+
+
+def test_deposits_linked_to_a_1099_nec_count_as_its_payers(db_path: Path, tmp_path: Path) -> None:
+    from finance_cli import txn_evidence
+
+    nec = "Nonemployee compensation 300.00"
+    with connect(db_path) as conn:
+        account = _account(conn, "checking")
+        _deposit(conn, "short-name", account, "TAMARACK HEALTH SYS AP PAYMENT", 10000, "2025-04-25", "Income: Business")
+        _deposit(conn, "mobile", account, "MOBILE CHECK DEPOSIT REF 0211", 10000, "2025-02-18", "Income: Business")
+        _deposit(conn, "named", account, "TAMARACK HEALTH SYSTEMS ACH", 10000, "2025-06-05", "Income: Business")
+        document = _import(conn, _write_pdf(tmp_path / "nec.pdf", [nec]), _payload(
+            doc_type="1099-NEC", issuer_key="tamarack-health-systems", issuer_name="Tamarack Health Systems",
+            boxes=[{"code": "1", "value_cents": 30000, "page": 1, "text": nec}],
+        ), issuer_key="tamarack-health-systems", account_id=account)["document"]
+        artifact = conn.execute("SELECT id FROM agent_artifacts WHERE sha256 = ?", (document["file_sha256"],)).fetchone()["id"]
+
+        result = _run_command(conn, ["reconcile", "--year", str(YEAR)])
+        box = _boxes(result, document["id"])["1"]
+        # The short-name ACH names its payer (`transfer_pairs.description_names_payer`); the check deposit names nobody.
+        assert (box["ledger_cents"], box["status"]) == (20000, "unexplained")
+        assert [row["id"] for row in box["unclaimed_rows"]] == ["mobile"]
+        assert "    no form names it    2025-02-18  MOBILE CHECK DEPOSIT REF 0211  $100.00  Income: Business  mobile" in result["cli_report"]
+        assert (f"finance_cli txn evidence add --txn '<txn_id>' --artifact {artifact} --kind other --commit "
+                "--reason '<reason>'") in result["cli_report"]
+
+        txn_evidence.handle_add({"txn_id": "mobile", "artifact_id": artifact, "kind": "other", "commit": True,
+                                 "reason": "Tamarack payment on the 1099-NEC"}, conn)
+        box = _boxes(_run_command(conn, ["reconcile", "--year", str(YEAR)]), document["id"])["1"]
+        assert (box["ledger_cents"], box["status"]) == (30000, "tie")
+        assert {row["id"]: row["linked_to_form"] for row in box["candidate_rows"]} == {
+            "mobile": True, "short-name": False, "named": False,
+        }
+
+
+def test_bank_1099_int_is_expected_only_from_booked_interest_and_clears_on_a_no_form_statement(
+    db_path: Path, tmp_path: Path,
+) -> None:
+    import shlex
+
+    from finance_cli import tax_readiness, tax_sources
+    from argparse import Namespace
+
+    client = "brightwater-events-llc"
+    nec = "Nonemployee compensation 312.00"
+    with connect(db_path) as conn:
+        conn.execute("INSERT INTO accounts (id, institution_name, account_name, account_type, card_ending) "
+                     "VALUES ('checking', 'Harbor Bank', 'Harbor Bank 1234', 'checking', '1234')")
+        conn.execute("INSERT INTO accounts (id, institution_name, account_name, account_type, card_ending) "
+                     "VALUES ('savings', 'Harbor Bank', 'Harbor Bank 9920', 'savings', '9920')")
+        conn.commit()
+        _source(conn, "bank-source", "Harbor Bank", "bank", account_id="checking")
+        _source(conn, "savings-source", "Harbor Bank Savings", "bank", account_id="savings")
+        # A client's 1099-NEC imported against the checking account adds no other form to that account.
+        _import(conn, _write_pdf(tmp_path / "nec.pdf", [nec]), _payload(
+            doc_type="1099-NEC", issuer_key=client, boxes=[{"code": "1", "value_cents": 31200, "page": 1, "text": nec}],
+        ), issuer_key=client, account_id="checking")
+
+        result = _run_command(conn, ["expected", "--year", str(YEAR)])
+        assert [(row["issuer_key"], row["doc_type"], row["status"]) for row in result["data"]["expectations"]] == [
+            (client, "1099-NEC", "received"),
+        ]
+        assert {(row["issuer_key"], row["account_id"]) for row in result["data"]["not_expected"]} == {
+            ("harbor-bank", "checking"), ("harbor-bank-savings", "savings"),
+        }
+        assert ("1099-INT from harbor-bank for account Harbor Bank 1234 (checking) is not expected (the books show "
+                "$0.00 of interest income, the reporting threshold is $10.00).") in result["cli_report"]
+
+        # Booked interest at the reporting threshold gives the reason: the form is then expected.
+        _transaction(conn, "interest", "checking", 1000, source_category="Interest Income")
+        result = _run_command(conn, ["expected", "--year", str(YEAR)])
+        missing = next(row for row in result["data"]["expectations"] if row["doc_type"] == "1099-INT")
+        assert (missing["issuer_key"], missing["account_id"], missing["status"]) == ("harbor-bank", "checking", "missing")
+        sentence = ("Expected 1099-INT from harbor-bank for account Harbor Bank 1234 (checking) is missing (the books show "
+                    "$10.00 of interest income, the reporting threshold is $10.00).")
+        assert missing["summary"] == sentence
+        readiness = tax_readiness.aggregate_readiness(conn, YEAR)
+        assert sentence in {row["detail"] for row in readiness["blockers"] if row["kind"] == "missing_expected_document"}
+
+        # The printed step records the taxpayer's statement; the expectation clears without a waiver.
+        attest = next(line for line in result["cli_report"].splitlines() if "tax doc attest-none" in line)
+        command = attest.split("record the taxpayer's statement: ", 1)[1]
+        assert command.endswith("--account-id checking --commit --reason '<taxpayer statement>'")
+        statement = "The bank told me the interest was reversed; no 1099-INT was issued."
+        argv = shlex.split(command.replace("<taxpayer statement>", statement))
+        committed = _run_command(conn, argv[3:])
+        assert committed["cli_report"].endswith(f'taxpayer\'s statement: "{statement}"')
+        row = next(row for row in _expectations(conn) if row["doc_type"] == "1099-INT")
+        assert row["status"] == "attested" and row["statement"] == statement
+        assert not [item for item in tax_readiness.aggregate_readiness(conn, YEAR)["blockers"]
+                    if item["kind"] == "missing_expected_document"]
+
+        # The same statement recorded on the source (tax sources mark) is read by the same owner.
+        _transaction(conn, "savings-interest", "savings", 2500, source_category="Interest Income")
+        assert any(row["source_id"] == "savings-source" and row["status"] == "missing" for row in _expectations(conn))
+        tax_sources.handle_sources_mark(Namespace(
+            year=YEAR, source="savings-source", account="savings", kind="tax_form", period=str(YEAR),
+            state="attested", form="1099-INT", statement="No 1099-INT came for the savings account.",
+            reason="taxpayer statement", commit=True,
+        ), conn)
+        savings = next(row for row in _expectations(conn) if row["source_id"] == "savings-source")
+        assert savings["status"] == "attested" and savings["statement"] == "No 1099-INT came for the savings account."

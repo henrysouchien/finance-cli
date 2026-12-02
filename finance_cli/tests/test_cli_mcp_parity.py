@@ -35,6 +35,7 @@ TOOL_TO_LEAF: dict[str, tuple[tuple[str, ...], dict[str, str]]] = {
     "ledger_batches": (("ledger", "batches"), {}),
     "ledger_show": (("ledger", "show"), {}),
     "transfers_review": (("txn", "transfers", "review"), {}),
+    "txn_evidence_list": (("txn", "evidence", "list"), {}),
     "setup_check": (("setup", "check"), {}),
 }
 

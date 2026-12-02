@@ -232,7 +232,7 @@ def test_c1_does_not_fire_below_threshold(db_path: Path) -> None:
     assert intervention is None
 
 
-def test_c1_action_scope_excludes_uncategorized_current_month_outflows(db_path: Path, monkeypatch) -> None:
+def test_c1_action_scope_covers_the_same_spending_as_its_month_to_date_total(db_path: Path, monkeypatch) -> None:
     with connect(db_path) as conn:
         checking_id = _seed_account(conn, account_type="checking", balance_cents=20_000)
         for month in ("2025-10-15", "2025-11-15", "2025-12-15", "2026-01-15", "2026-02-15", "2026-03-15"):
@@ -244,7 +244,7 @@ def test_c1_action_scope_excludes_uncategorized_current_month_outflows(db_path: 
             category_name=None,
             amount_cents=-300_000,
             txn_date="2026-04-05",
-            description="Uncategorized transfer-like outflow",
+            description="Not yet categorized",
         )
 
         intervention = evaluate_c1_forward_burn(conn, build_context(conn, now=NOW))
@@ -252,9 +252,10 @@ def test_c1_action_scope_excludes_uncategorized_current_month_outflows(db_path: 
         monkeypatch.setattr(spending_cmd, "date", _FixedSpendingDate)
         action_report = spending_cmd.handle_trends(Namespace(**intervention.action.params), conn)
 
+    # Spending totals include uncategorized spending, so the drilldown does too: $900 + $3,000.
     assert intervention.action is not None
-    assert intervention.action.params["categories"] == ["Dining"]
-    assert action_report["data"]["totals_cents"]["2026-04"] == 90_000
+    assert intervention.action.params["categories"] == ["Uncategorized", "Dining"]
+    assert action_report["data"]["totals_cents"]["2026-04"] == 390_000
 
 
 def test_c2_fires_for_fixed_bill_that_would_leave_low_balance(db_path: Path) -> None:
@@ -712,7 +713,9 @@ def test_c4_does_not_fire_on_a_ledger_that_records_no_income(db_path: Path) -> N
     assert "C-4" not in {item.pattern_id for item in result.interventions}
 
 
-def test_c4_ignores_noise_and_uses_executable_spending_trends_action(db_path: Path, monkeypatch) -> None:
+def test_c4_counts_uncategorized_spending_ignores_noise_and_uses_executable_spending_trends_action(
+    db_path: Path, monkeypatch
+) -> None:
     with connect(db_path) as conn:
         checking_id = _seed_account(conn, account_type="checking", balance_cents=200_000)
         _seed_transaction(
@@ -765,7 +768,7 @@ def test_c4_ignores_noise_and_uses_executable_spending_trends_action(db_path: Pa
             category_name=None,
             amount_cents=-300_000,
             txn_date="2026-04-08",
-            description="Uncategorized transfer-like outflow",
+            description="Not yet categorized",
         )
         _seed_transaction(
             conn,
@@ -781,16 +784,18 @@ def test_c4_ignores_noise_and_uses_executable_spending_trends_action(db_path: Pa
         monkeypatch.setattr(spending_cmd, "date", _FixedSpendingDate)
         action_report = spending_cmd.handle_trends(Namespace(**intervention.action.params), conn)
 
+    # Rent + Dining + the uncategorized outflow, as "Spending this month" counts them; the payment, the
+    # inactive row, last month's row and the business meal stay out.
     assert intervention is not None
-    assert "$1,800.00 against $1,500.00" in intervention.headline
-    assert intervention.dollar_impact_cents == 30_000
+    assert "$4,800.00 against $1,500.00" in intervention.headline
+    assert intervention.dollar_impact_cents == 330_000
     assert intervention.action is not None
     assert intervention.action.params == {
         "months": 1,
         "view": "personal",
-        "categories": ["Rent", "Dining"],
+        "categories": ["Uncategorized", "Rent", "Dining"],
     }
-    assert action_report["data"]["totals_cents"]["2026-04"] == 180_000
+    assert action_report["data"]["totals_cents"]["2026-04"] == 480_000
 
 
 def test_c4_does_not_fire_when_month_to_date_income_covers_expenses(db_path: Path) -> None:
@@ -870,9 +875,6 @@ def test_c4_engine_ladder_frames_mtd_gap_as_progress_at_risk(db_path: Path) -> N
     assert c4.tier4_ladder is not None
     assert "progress at risk" in c4.tier4_ladder
     assert "faster" not in c4.tier4_ladder
-
-    c5 = next(item for item in result.interventions if item.pattern_id == "C-5")
-    assert "fastest lever right now" not in c5.headline
 
 
 def test_c6_fires_for_repeated_overdraft_fees_and_next_day_deposits(db_path: Path) -> None:
@@ -1164,19 +1166,20 @@ def test_c5_fires_below_target_computes_months_to_target_and_uses_fallback_ladde
     assert "3-month emergency fund" in c5.tier4_ladder
 
 
-def test_c5_accelerator_suggestion_uses_top_cofired_intervention(db_path: Path) -> None:
+def test_c5_target_is_three_months_of_essentials(db_path: Path) -> None:
     with connect(db_path) as conn:
         checking_id = _seed_account(conn, account_type="checking", balance_cents=50_000)
         for month in ("2026-01-15", "2026-02-15", "2026-03-15"):
             _seed_transaction(conn, account_id=checking_id, category_name="Income: Salary", amount_cents=200_000, txn_date=month)
             _seed_transaction(conn, account_id=checking_id, category_name="Rent", amount_cents=-100_000, txn_date=month)
-
-        _seed_credit_card(conn, institution_name="High", balance_cents=-90_000, apr=29.99, min_payment_cents=3_000, card_ending="1111")
-        _seed_credit_card(conn, institution_name="Mid", balance_cents=-30_000, apr=19.99, min_payment_cents=500, card_ending="2222")
-        _seed_credit_card(conn, institution_name="Low", balance_cents=-5_000, apr=9.99, min_payment_cents=200, card_ending="3333")
+            _seed_transaction(conn, account_id=checking_id, category_name="Dining", amount_cents=-50_000, txn_date=month)
 
         result = run_engine(conn, now=NOW)
 
     c5 = next(item for item in result.interventions if item.pattern_id == "C-5")
-    assert "{accelerator_suggestion}" not in c5.headline
-    assert "fastest lever right now" in c5.headline
+    # Rent is the only essential: $1,000/mo, so the target is $3,000; dining counts toward the saving pace only.
+    assert c5.headline == (
+        "Your 3-month emergency fund target is $3,000.00 (3 months of essentials). You have $500.00. "
+        "At your current saving pace you hit it in 5.0 months."
+    )
+    assert "Current runway: 0.5 months of essentials" in c5.detail_bullets

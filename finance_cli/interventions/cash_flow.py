@@ -9,13 +9,11 @@ import sqlite3
 
 from ..commands.common import fmt_dollars, month_pace_ready, month_through_label, transaction_date_span
 from ..models import cents_to_dollars
+from ..spending_analysis import essential_monthly_cents
 from .context import InterventionContext
 from .helpers import (
-    complete_month_keys,
     expense_filter_clause,
-    income_by_stream,
     trailing_avg_expenses_cents,
-    trailing_month_keys,
 )
 from .registry import (
     CFPDomain,
@@ -428,17 +426,19 @@ def _current_month_expense_categories(
     use_type: str = "Personal",
 ) -> list[str]:
     month_start = today.replace(day=1).isoformat()
+    # The drilldown covers the same spending as the month-to-date total, so uncategorized rows appear
+    # under the name `spending_trends` gives them.
     rows = conn.execute(
         f"""
-        SELECT c.name AS category_name,
+        SELECT COALESCE(c.name, 'Uncategorized') AS category_name,
                COALESCE(SUM(ABS(t.amount_cents)), 0) AS total_cents
           FROM transactions t
-          JOIN categories c ON c.id = t.category_id
+          LEFT JOIN categories c ON c.id = t.category_id
          WHERE {expense_filter_clause(use_type=use_type)}
            AND t.date >= ?
            AND t.date <= ?
-         GROUP BY c.name
-         ORDER BY total_cents DESC, c.name
+         GROUP BY COALESCE(c.name, 'Uncategorized')
+         ORDER BY total_cents DESC, category_name
         """,
         (month_start, today.isoformat()),
     ).fetchall()
@@ -790,7 +790,7 @@ def evaluate_c1_forward_burn(conn: sqlite3.Connection, ctx: InterventionContext)
         f"""
         SELECT COALESCE(SUM(ABS(t.amount_cents)), 0) AS mtd_spend_cents
           FROM transactions t
-          JOIN categories c ON c.id = t.category_id
+          LEFT JOIN categories c ON c.id = t.category_id
          WHERE {expense_filter_clause(use_type="Personal")}
            AND t.date >= ?
            AND t.date <= ?
@@ -880,7 +880,7 @@ def evaluate_c4_income_vs_expense_mtd(
         f"""
         SELECT COALESCE(SUM(ABS(t.amount_cents)), 0) AS expense_cents
           FROM transactions t
-          JOIN categories c ON c.id = t.category_id
+          LEFT JOIN categories c ON c.id = t.category_id
          WHERE {expense_filter_clause(use_type="Personal")}
            AND t.date >= ?
            AND t.date <= ?
@@ -1044,40 +1044,31 @@ def evaluate_c6_late_deposit_overdraft(
 )
 def evaluate_c5_buffer_health(conn: sqlite3.Connection, ctx: InterventionContext) -> Intervention | None:
     current_liquid_cents = _current_liquid_cash_cents(conn)
-    monthly_expense_cents = ctx.trailing_3mo_avg_expense_cents
-    if current_liquid_cents is None or monthly_expense_cents is None:
+    monthly_savings_cents = ctx.monthly_saving_cents
+    monthly_essential_cents = essential_monthly_cents(conn, as_of=ctx.now.date(), rules_path=ctx.rules_path)
+    if current_liquid_cents is None or monthly_savings_cents is None or monthly_essential_cents <= 0:
         return None
-    target_cents = monthly_expense_cents * 3
-    if target_cents <= 0 or current_liquid_cents >= target_cents:
+    target_cents = monthly_essential_cents * 3
+    if current_liquid_cents >= target_cents:
         return None
 
-    as_of = ctx.now.date()
-    complete_months = complete_month_keys(conn, trailing_month_keys(as_of, 3), as_of=as_of)
-    income_rows = income_by_stream(conn, months=3, as_of=as_of)
-    trailing_income_cents = sum(int(row["total_cents"]) for row in income_rows if row["month"] in complete_months)
-    monthly_savings_cents = int(
-        (Decimal(trailing_income_cents) / Decimal(len(complete_months)) - Decimal(monthly_expense_cents)).quantize(
-            Decimal("1"),
-            rounding=ROUND_HALF_UP,
-        )
+    runway_months = Decimal(current_liquid_cents) / Decimal(monthly_essential_cents)
+    target_sentence = (
+        f"Your 3-month emergency fund target is {fmt_dollars(cents_to_dollars(target_cents))} "
+        "(3 months of essentials). "
+        f"You have {fmt_dollars(cents_to_dollars(current_liquid_cents))}. "
     )
-    runway_months = Decimal(current_liquid_cents) / Decimal(monthly_expense_cents)
     if monthly_savings_cents > 0:
         months_to_target = Decimal(target_cents - current_liquid_cents) / Decimal(monthly_savings_cents)
         headline = (
-            f"Your 3-month emergency fund target is {fmt_dollars(cents_to_dollars(target_cents))}. "
-            f"You have {fmt_dollars(cents_to_dollars(current_liquid_cents))}. "
-            f"At your current saving pace you hit it in {_month_text(months_to_target)} months. "
-            "{accelerator_suggestion}"
+            f"{target_sentence}"
+            f"At your current saving pace you hit it in {_month_text(months_to_target)} months."
         )
     else:
-        needed_monthly_cents = max(monthly_expense_cents - max(monthly_savings_cents, 0), 0)
         headline = (
-            f"Your 3-month emergency fund target is {fmt_dollars(cents_to_dollars(target_cents))}. "
-            f"You have {fmt_dollars(cents_to_dollars(current_liquid_cents))}. "
+            f"{target_sentence}"
             f"At current pace you're not gaining ground - worth finding "
-            f"{fmt_dollars(cents_to_dollars(needed_monthly_cents))}/mo. "
-            "{accelerator_suggestion}"
+            f"{fmt_dollars(cents_to_dollars(monthly_essential_cents))}/mo."
         )
 
     if any(goal.target_cents is not None for goal in ctx.goals):
@@ -1102,7 +1093,7 @@ def evaluate_c5_buffer_health(conn: sqlite3.Connection, ctx: InterventionContext
 
     detail_bullets = [
         f"Target gap: {fmt_dollars(cents_to_dollars(target_cents - current_liquid_cents))}",
-        f"Current runway: {_month_text(runway_months)} months at your trailing expense pace",
+        f"Current runway: {_month_text(runway_months)} months of essentials",
         f"Monthly saving pace: {fmt_dollars(cents_to_dollars(monthly_savings_cents))}",
     ]
 

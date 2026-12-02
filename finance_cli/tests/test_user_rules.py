@@ -191,7 +191,7 @@ def test_match_keyword_rule_loom_dot_com_avoids_bloomingdales_false_positive(tmp
 
 
 def test_canonical_categories_has_expected_size() -> None:
-    assert len(CANONICAL_CATEGORIES) == 39
+    assert len(CANONICAL_CATEGORIES) == 40
 
 
 def test_alias_resolution_is_single_pass_no_chaining(tmp_path: Path) -> None:

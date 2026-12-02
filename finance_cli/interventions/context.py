@@ -5,8 +5,10 @@ from datetime import datetime
 from pathlib import Path
 import sqlite3
 
+from ..commands.goal_cmd import DOLLAR_METRICS, goal_metric_value
 from ..db import _connected_main_db_path
-from .helpers import trailing_avg_expenses_cents
+from ..spending_analysis import essential_monthly_cents
+from .helpers import trailing_avg_expenses_cents, trailing_monthly_saving_cents
 
 
 @dataclass(frozen=True)
@@ -20,6 +22,8 @@ class Goal:
     starting_pct: float | None
     direction: str
     deadline: str | None
+    # The metric's value now (`goal_cmd.goal_metric_value`), for a dollar metric; None for a rate.
+    current_cents: int | None
 
 
 @dataclass(frozen=True)
@@ -27,6 +31,8 @@ class FallbackGoal:
     label: str
     target_cents: int | None
     is_fallback: bool
+    # Liquid cash now: how much of the stand-in emergency fund is already held.
+    current_cents: int | None
 
 
 @dataclass(frozen=True)
@@ -48,6 +54,9 @@ class InterventionContext:
     fallback_goal: FallbackGoal
     strategy_prefs: StrategyPrefs
     trailing_3mo_avg_expense_cents: int | None
+    # Income minus spending per month over the last 3 complete months (`helpers.trailing_monthly_saving_cents`):
+    # how fast a goal grows, so how many weeks a dollar amount moves it.
+    monthly_saving_cents: int | None
     recent_fires: dict[str, datetime]
     recent_dismissals: dict[str, datetime]
     muted_patterns: frozenset[str]
@@ -56,11 +65,14 @@ class InterventionContext:
     fire_surfaces: frozenset[str] = frozenset()
 
 
-def build_fallback_goal(trailing_3mo_avg_expense_cents: int | None) -> FallbackGoal:
+def build_fallback_goal(essential_monthly: int, liquid_cash_cents: int) -> FallbackGoal:
+    """The stand-in goal for a user with none: a 3-month emergency fund, in months of essentials
+    (`spending_analysis.essential_monthly_cents`), the one emergency-fund definition."""
     return FallbackGoal(
         label="3-month emergency fund",
-        target_cents=None if trailing_3mo_avg_expense_cents is None else trailing_3mo_avg_expense_cents * 3,
+        target_cents=essential_monthly * 3 if essential_monthly > 0 else None,
         is_fallback=True,
+        current_cents=liquid_cash_cents,
     )
 
 
@@ -136,6 +148,9 @@ def _load_goals(conn: sqlite3.Connection) -> tuple[Goal, ...]:
             starting_pct=None if row["starting_pct"] is None else float(row["starting_pct"]),
             direction=str(row["direction"]),
             deadline=None if row["deadline"] is None else str(row["deadline"]),
+            current_cents=(
+                int(goal_metric_value(conn, str(row["metric"]))) if str(row["metric"]) in DOLLAR_METRICS else None
+            ),
         )
         for row in rows
     )
@@ -176,9 +191,13 @@ def build_context(
         data_dir=resolved_data_dir,
         rules_path=rules_path,
         goals=_load_goals(conn),
-        fallback_goal=build_fallback_goal(trailing_3mo_avg_expense_cents),
+        fallback_goal=build_fallback_goal(
+            essential_monthly_cents(conn, as_of=as_of, rules_path=rules_path),
+            int(goal_metric_value(conn, "liquid_cash")),
+        ),
         strategy_prefs=_load_strategy_prefs(conn),
         trailing_3mo_avg_expense_cents=trailing_3mo_avg_expense_cents,
+        monthly_saving_cents=trailing_monthly_saving_cents(conn, 3, as_of=as_of),
         recent_fires=_load_recent_fires(conn, fire_surfaces),
         recent_dismissals=_load_recent_dismissals(conn),
         muted_patterns=_load_muted_patterns(conn),

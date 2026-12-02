@@ -97,8 +97,10 @@ def test_budget_alerts_over_budget(db_path: Path, monkeypatch) -> None:
     assert result["alerts"][0]["severity"] == "over"
 
 
-def test_budget_alerts_early_month_low_confidence(db_path: Path, monkeypatch) -> None:
-    _freeze_today(monkeypatch, 2026, 3, 2)
+def test_the_first_days_of_a_month_are_too_few_to_project(db_path: Path, monkeypatch) -> None:
+    """Two $10 coffees on Mar 1-2 are not a month: no forecast, pace or at-risk call until 4 days have data."""
+    from finance_cli.commands import budget as budget_cmd
+
     with connect(db_path) as conn:
         category_id = _seed_category(conn, "Coffee")
         set_budget(
@@ -109,14 +111,38 @@ def test_budget_alerts_early_month_low_confidence(db_path: Path, monkeypatch) ->
             effective_from="2026-03-01",
             use_type="Personal",
         )
+        _seed_txn(conn, category_id=category_id, txn_date="2026-03-01", amount_cents=-1_000)
         _seed_txn(conn, category_id=category_id, txn_date="2026-03-02", amount_cents=-1_000)
 
-        result = budget_engine.budget_alerts(conn, month="2026-03")
+        _freeze_today(monkeypatch, 2026, 3, 2)
+        monkeypatch.setattr(budget_cmd, "local_today", lambda: date(2026, 3, 2))
+        forecast = budget_cmd.handle_forecast(_budget_args("2026-03"), conn)
+        alerts = budget_cmd.handle_alerts(_budget_args("2026-03"), conn)
 
-    assert result["days_elapsed"] == 2
-    assert result["low_confidence"] is True
-    assert result["alert_count"] == 1
-    assert result["alerts"][0]["severity"] == "alert"
+        _seed_txn(conn, category_id=category_id, txn_date="2026-03-04", amount_cents=-1_000)
+        _freeze_today(monkeypatch, 2026, 3, 4)
+        monkeypatch.setattr(budget_cmd, "local_today", lambda: date(2026, 3, 4))
+        day_four = budget_cmd.handle_forecast(_budget_args("2026-03"), conn)
+
+    # Day 2: spent so far and the budget, the days of data, and no projected figure.
+    assert forecast["data"]["pace_ready"] is False
+    assert [row["forecast"] for row in forecast["data"]["forecast"]] == [None]
+    assert forecast["cli_report"].splitlines() == [
+        "March 2026 has 2 days of data (Mar 1-2), too few to project the month: its figure covers those days only - "
+        "no projection, pace, risk of going over or on-track call until 4 days have data, and it is not comparable "
+        "with another month and is not averaged.",
+        "Coffee: spent=20.00 budget=100.00",
+    ]
+    on_track = forecast["data"]["on_track"]
+    assert on_track["answerable"] is False
+    assert "only 2 days of March 2026 (Mar 1-2) have data, too few to project the month" in on_track["answer"]
+    assert "Coffee $20.00 spent of $100.00, $80.00 left" in on_track["answer"]
+    assert (alerts["data"]["alerts"], alerts["data"]["alert_count"], alerts["data"]["ok_count"]) == ([], None, None)
+    assert "on pace" not in alerts["cli_report"]
+    assert alerts["cli_report"].splitlines()[0] == "Budget Alerts - March 2026 (through Mar 2)"
+    # Day 4 with data through Mar 4: the month is projected.
+    assert day_four["data"]["pace_ready"] is True
+    assert day_four["cli_report"].splitlines()[-1] == "Coffee: forecast=232.50 budget=100.00"
 
 
 def test_budget_alerts_past_month_uses_full_month_elapsed(db_path: Path, monkeypatch) -> None:
@@ -137,7 +163,6 @@ def test_budget_alerts_past_month_uses_full_month_elapsed(db_path: Path, monkeyp
 
     assert result["days_elapsed"] == 28
     assert result["days_remaining"] == 0
-    assert result["low_confidence"] is False
     assert result["warn_count"] == 1
     assert result["alerts"][0]["severity"] == "warn"
 

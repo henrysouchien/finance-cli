@@ -554,7 +554,8 @@ def _summary_money_position_annotation(
             if gap > 0:
                 name = str(goal.get("name") or "your goal")
                 months = _as_float_or_none(goal.get("estimated_months"))
-                time_text = f"; ~{max(1, round(months))} mos left" if months is not None else ""
+                rounded = max(1, round(months)) if months is not None else None
+                time_text = f"; ~{rounded} {'mo' if rounded == 1 else 'mos'} left" if rounded is not None else ""
                 return _summary_annotation(
                     f"{_summary_format_dollars(gap)} from {name}{time_text}.",
                     "coach",
@@ -1830,7 +1831,7 @@ def _goal_living_margin(goal: Mapping[str, Any]) -> LivingMargin:
             source=_GOALS_SOURCE,
             text=(
                 f"{_goal_format_delta(goal, remaining)} left. "
-                f"At this pace, target is about {estimated_months} months away."
+                f"At this pace, target is about {estimated_months} {'month' if estimated_months == 1 else 'months'} away."
             ),
             tone="positive",
         )
@@ -1931,7 +1932,11 @@ def _goal_insight(goals: list[dict[str, Any]]) -> RecommendationInsight | None:
         name = str(best.get("name") or "Goal")
         text += f" Push surplus toward {name}: {_goal_clamped_progress(best):.0f}% complete"
         estimated_months = best.get("estimated_months")
-        text += f" with about {estimated_months} months to go." if estimated_months is not None else "."
+        text += (
+            f" with about {estimated_months} {'month' if estimated_months == 1 else 'months'} to go."
+            if estimated_months is not None
+            else "."
+        )
 
     return recommendation_insight(
         source=_GOALS_SOURCE,

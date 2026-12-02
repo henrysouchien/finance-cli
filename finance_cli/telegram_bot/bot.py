@@ -210,6 +210,77 @@ def _write_private_bytes(path: Path, payload: bytes) -> None:
             os.close(fd)
 
 
+def telegram_upload_dir(addressed_db_path: Path | str) -> Path:
+    """Where a Telegram document is kept: the ``telegram`` folder of the uploads of the ledger addressed as
+    ``addressed_db_path`` (``finance_cli.uploads.user_uploads_dir``), so the gateway's file tools find it."""
+    return user_uploads_dir(Path(addressed_db_path)) / "telegram"
+
+
+async def stage_telegram_document(api: TelegramAPI, document: dict[str, Any], upload_dir: Path) -> tuple[Path, str]:
+    """Download a Telegram document into ``upload_dir`` (``telegram_upload_dir``) and return its path and suffix.
+
+    Raises ``ValueError`` with a message for the user when the document is not an importable CSV/PDF or is too
+    large; any other error is a download failure."""
+    file_id = document.get("file_id")
+    if not isinstance(file_id, str) or not file_id.strip():
+        raise ValueError("Telegram did not include a file id for that document.")
+
+    suffix = _document_import_suffix(document)
+    if suffix is None:
+        raise ValueError("I can import CSV or PDF statements from Telegram. Send a .csv or .pdf file.")
+
+    declared_size = _document_size_bytes(document)
+    if declared_size is not None and declared_size > _MAX_TELEGRAM_IMPORT_BYTES:
+        raise ValueError("That file is too large for Telegram import. Use the web upload for files over 20 MB.")
+
+    file_info = await api.get_file(file_id)
+    file_path = file_info.get("file_path")
+    if not isinstance(file_path, str) or not file_path.strip():
+        raise RuntimeError("Telegram did not return a downloadable file path.")
+
+    remote_size = _document_size_bytes(file_info)
+    if remote_size is not None and remote_size > _MAX_TELEGRAM_IMPORT_BYTES:
+        raise ValueError("That file is too large for Telegram import. Use the web upload for files over 20 MB.")
+
+    payload = await api.download_file(file_path, max_bytes=_MAX_TELEGRAM_IMPORT_BYTES)
+    if len(payload) > _MAX_TELEGRAM_IMPORT_BYTES:
+        raise ValueError("That file is too large for Telegram import. Use the web upload for files over 20 MB.")
+    if not payload:
+        raise ValueError("Telegram returned an empty file.")
+
+    _log_upload_cleanup(_cleanup_telegram_uploads(upload_dir))
+    raw_name = document.get("file_name")
+    staged_path = new_upload_path(upload_dir, raw_name if isinstance(raw_name, str) else None, suffix)
+    _write_private_bytes(staged_path, payload)
+    _log_upload_cleanup(_cleanup_telegram_uploads(upload_dir, protected_paths=[staged_path]))
+    return staged_path, suffix
+
+
+def _log_upload_cleanup(result: dict[str, int]) -> None:
+    if result["deleted"]:
+        log.info("Cleaned up %d Telegram upload(s), %d bytes removed", result["deleted"], result["bytes_deleted"])
+
+
+def telegram_document_turn(staged_path: Path, suffix: str, caption: object = None) -> tuple[str, str]:
+    """The receipt sent to the user and the prompt the model gets for a staged Telegram document. The model gets the
+    file's reference inside the user's uploads (``finance_cli.uploads.upload_reference``), never a server path."""
+    tool = "ingest_csv" if suffix == ".csv" else "ingest_statement"
+    institution = ', institution="auto"' if suffix == ".csv" else ""
+    file_kind = "CSV" if suffix == ".csv" else "PDF"
+    reference = upload_reference(str(staged_path))
+    receipt = f"Received the {file_kind} upload. I saved it for import and will process it now."
+    prompt = (
+        f"The user uploaded a {file_kind} statement through Telegram.\n"
+        f"upload_path: {reference}\n"
+        f"Import it with {tool}(file={json.dumps(reference)}{institution}, commit=True). The user approves on "
+        "the approval prompt, which lists the rows it saves; nothing is saved until the result says saved=true.\n"
+        "After the import, summarize the inserted and skipped rows from that result and the next cleanup step."
+    )
+    if isinstance(caption, str) and caption.strip():
+        prompt += f"\nUser caption: {caption.strip()}"
+    return receipt, prompt
+
+
 def _cleanup_telegram_uploads(
     upload_dir: Path,
     *,
@@ -471,8 +542,7 @@ class TelegramBot:
         )
 
     def _telegram_upload_dir(self) -> Path:
-        db_path = self._store.addressed_db_path if self._store is not None else get_db_path()
-        return user_uploads_dir(Path(db_path)) / "telegram"
+        return telegram_upload_dir(self._store.addressed_db_path if self._store is not None else get_db_path())
 
     def _cleanup_telegram_uploads_if_due(
         self,
@@ -502,44 +572,9 @@ class TelegramBot:
             )
 
     async def _stage_telegram_document(self, document: dict[str, Any]) -> tuple[Path, str]:
-        file_id = document.get("file_id")
-        if not isinstance(file_id, str) or not file_id.strip():
-            raise ValueError("Telegram did not include a file id for that document.")
-
-        suffix = _document_import_suffix(document)
-        if suffix is None:
-            raise ValueError("I can import CSV or PDF statements from Telegram. Send a .csv or .pdf file.")
-
-        declared_size = _document_size_bytes(document)
-        if declared_size is not None and declared_size > _MAX_TELEGRAM_IMPORT_BYTES:
-            raise ValueError("That file is too large for Telegram import. Use the web upload for files over 20 MB.")
-
-        file_info = await self._api.get_file(file_id)
-        file_path = file_info.get("file_path")
-        if not isinstance(file_path, str) or not file_path.strip():
-            raise RuntimeError("Telegram did not return a downloadable file path.")
-
-        remote_size = _document_size_bytes(file_info)
-        if remote_size is not None and remote_size > _MAX_TELEGRAM_IMPORT_BYTES:
-            raise ValueError("That file is too large for Telegram import. Use the web upload for files over 20 MB.")
-
-        payload = await self._api.download_file(
-            file_path,
-            max_bytes=_MAX_TELEGRAM_IMPORT_BYTES,
-        )
-        if len(payload) > _MAX_TELEGRAM_IMPORT_BYTES:
-            raise ValueError("That file is too large for Telegram import. Use the web upload for files over 20 MB.")
-        if not payload:
-            raise ValueError("Telegram returned an empty file.")
-
-        self._cleanup_telegram_uploads_if_due(force=True)
-        raw_name = document.get("file_name")
-        staged_path = new_upload_path(
-            self._telegram_upload_dir(), raw_name if isinstance(raw_name, str) else None, suffix
-        )
-        _write_private_bytes(staged_path, payload)
-        self._cleanup_telegram_uploads_if_due(force=True, protected_paths=[staged_path])
-        return staged_path, suffix
+        staged = await stage_telegram_document(self._api, document, self._telegram_upload_dir())
+        self._last_upload_cleanup_time = time.time()
+        return staged
 
     async def _handle_document_message(
         self,
@@ -568,26 +603,8 @@ class TelegramBot:
             )
             return
 
-        tool = "ingest_csv" if suffix == ".csv" else "ingest_statement"
-        institution = ', institution="auto"' if suffix == ".csv" else ""
-        file_kind = "CSV" if suffix == ".csv" else "PDF"
-
-        await self._api.send_message(
-            chat_id,
-            f"Received the {file_kind} upload. I saved it for import and will process it now.",
-        )
-        # The model gets the file's reference inside the user's uploads (`finance_cli.uploads`), never a server path.
-        reference = upload_reference(str(staged_path))
-        prompt = (
-            f"The user uploaded a {file_kind} statement through Telegram.\n"
-            f"upload_path: {reference}\n"
-            f"Import it with {tool}(file={json.dumps(reference)}{institution}, commit=True). The user approves on "
-            "the approval prompt, which lists the rows it saves; nothing is saved until the result says saved=true.\n"
-            "After the import, summarize the inserted and skipped rows from that result and the next cleanup step."
-        )
-        caption = document.get("caption")
-        if isinstance(caption, str) and caption.strip():
-            prompt += f"\nUser caption: {caption.strip()}"
+        receipt, prompt = telegram_document_turn(staged_path, suffix, document.get("caption"))
+        await self._api.send_message(chat_id, receipt)
         await self._run_as_current_task(
             self._handle_agent_message(chat_id, prompt, message_time=message_time)
         )

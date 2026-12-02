@@ -529,12 +529,12 @@ def import_pdf_statement(
     )
 
 
-def statement_balance_is_current(conn: sqlite3.Connection, account_id: str, period_end: str) -> bool:
-    """Whether a statement ending ``period_end`` is the newest balance evidence for the account.
+def _statement_balance_is_current(conn: sqlite3.Connection, account_id: str, as_of: str) -> bool:
+    """Whether a balance stated as of ``as_of`` is the newest balance evidence for the account.
 
     Evidence is the account's balance snapshots (Plaid sync, manual updates and
     statements date theirs as of the balance), its balance write when it has no
-    snapshot, and its transactions: a row dated after the period end moved the
+    snapshot, and its transactions: a row dated after ``as_of`` moved the
     balance since the statement closed.
     """
     row = conn.execute(
@@ -552,9 +552,33 @@ def statement_balance_is_current(conn: sqlite3.Connection, account_id: str, peri
         return False
     newest = row["snapshot_date"] or row["updated_date"]
     return all(
-        evidence is None or str(period_end) >= str(evidence)[:10]
+        evidence is None or str(as_of) >= str(evidence)[:10]
         for evidence in (newest, row["latest_txn_date"])
     )
+
+
+def record_statement_balance(conn: sqlite3.Connection, account_id: str, balance_cents: int, as_of: str) -> None:
+    """Record the balance an imported file states for its account as of ``as_of`` (a PDF statement's closing
+    balance at its period end, a CSV export's last running balance at that row's date).
+
+    The figure is history at its date (a balance snapshot); it is the account's current balance only when
+    nothing newer is known, so an old statement never replaces a newer balance.
+    """
+    conn.execute(
+        """
+        INSERT INTO balance_snapshots (
+            id, account_id, balance_current_cents, source, snapshot_date
+        ) VALUES (?, ?, ?, 'manual', ?)
+        ON CONFLICT(account_id, snapshot_date, source) DO UPDATE SET
+            balance_current_cents = excluded.balance_current_cents
+        """,
+        (uuid.uuid4().hex, account_id, balance_cents, as_of),
+    )
+    if _statement_balance_is_current(conn, account_id, as_of):
+        conn.execute(
+            "UPDATE accounts SET balance_current_cents = ?, balance_updated_at = datetime('now') WHERE id = ?",
+            (balance_cents, account_id),
+        )
 
 
 def import_extracted_statement(
@@ -898,28 +922,9 @@ def import_extracted_statement(
 
     if not dry_run:
         if extracted.new_balance_cents is not None and effective_account_id and extracted.statement_period_end:
-            # A statement's closing balance is history at its period end; it is the
-            # account's current balance only when nothing newer is known.
-            conn.execute(
-                """
-                INSERT INTO balance_snapshots (
-                    id, account_id, balance_current_cents, source, snapshot_date
-                ) VALUES (?, ?, ?, 'manual', ?)
-                ON CONFLICT(account_id, snapshot_date, source) DO UPDATE SET
-                    balance_current_cents = excluded.balance_current_cents
-                """,
-                (
-                    uuid.uuid4().hex,
-                    effective_account_id,
-                    extracted.new_balance_cents,
-                    extracted.statement_period_end,
-                ),
+            record_statement_balance(
+                conn, effective_account_id, extracted.new_balance_cents, str(extracted.statement_period_end)
             )
-            if statement_balance_is_current(conn, effective_account_id, str(extracted.statement_period_end)):
-                conn.execute(
-                    "UPDATE accounts SET balance_current_cents = ?, balance_updated_at = datetime('now') WHERE id = ?",
-                    (extracted.new_balance_cents, effective_account_id),
-                )
 
         statement_account_type = str(extracted.statement_account_type or "").strip().lower()
         is_credit_statement = statement_account_type in {"credit_card", "credit card", "credit"}

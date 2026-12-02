@@ -360,7 +360,7 @@ def test_i2_runs_through_engine_and_action_queue(db_path: Path) -> None:
         result = run_engine(conn, now=NOW)
 
     assert any(item.pattern_id == "I-2" for item in result.interventions)
-    assert any(item.pattern_id == "I-2" for item in result.get_for_surface("action_queue"))
+    assert any(item.pattern_id == "I-2" for item in result.get_for_surface("agent_prompt"))
 
 
 def test_i2_suppresses_when_no_source_reaches_50_percent(db_path: Path) -> None:
@@ -538,7 +538,7 @@ def test_i3_runs_through_engine_and_action_queue(db_path: Path) -> None:
         result = run_engine(conn, now=SEASONAL_NOW)
 
     assert any(item.pattern_id == "I-3" for item in result.interventions)
-    assert any(item.pattern_id == "I-3" for item in result.get_for_surface("action_queue"))
+    assert any(item.pattern_id == "I-3" for item in result.get_for_surface("agent_prompt"))
 
 
 def test_i3_suppresses_when_slow_season_is_outside_lead_window(db_path: Path) -> None:
@@ -716,7 +716,7 @@ def test_i4_runs_through_engine_and_action_queue(db_path: Path) -> None:
         result = run_engine(conn, now=NOW)
 
     assert any(item.pattern_id == "I-4" for item in result.interventions)
-    assert any(item.pattern_id == "I-4" for item in result.get_for_surface("action_queue"))
+    assert any(item.pattern_id == "I-4" for item in result.get_for_surface("agent_prompt"))
 
 
 def test_i4_suppresses_when_billable_cluster_is_too_small(db_path: Path) -> None:

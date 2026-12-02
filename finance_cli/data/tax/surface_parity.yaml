@@ -44,10 +44,12 @@ leaves:
     cli_only: true
     regulated_scope: false
     reason: Read-only comparison surfaced to agents through `explainer.json` in the presend packet.
-  tax.map.rollover:
+  tax.map.rollover: &cli_only_map
     cli_only: true
     regulated_scope: false
-    reason: Schedule C map rollover is an operator maintenance step.
+    reason: Reading, rolling over and correcting the Schedule C map are operator steps on the CLI.
+  tax.map.list: *cli_only_map
+  tax.map.set-line: *cli_only_map
   tax.tables.verify: &cli_only_tables
     cli_only: true
     regulated_scope: false
@@ -82,6 +84,7 @@ leaves:
   tax.sources.list: *cli_only_sources
   tax.sources.mark: *cli_only_sources
   tax.sources.status: *cli_only_sources
+  tax.sources.update: *cli_only_sources
   tax.doc.attest-none: &cli_only_docs
     cli_only: true
     regulated_scope: false

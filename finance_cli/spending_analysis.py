@@ -28,6 +28,7 @@ _EXCLUDED_CATEGORIES = frozenset({
     "Income: Salary",
     "Income: Business",
     "Income: Other",
+    "Income: Interest",
 })
 
 
@@ -183,3 +184,30 @@ def category_spending_averages(
 
     categories.sort(key=lambda item: (-item.avg_monthly_cents, item.category_name.casefold()))
     return categories
+
+
+def essential_monthly_cents(
+    conn: sqlite3.Connection,
+    *,
+    months: int = 3,
+    as_of: date | None = None,
+    rules_path: Path | None = None,
+    use_type: str | None = None,
+) -> int:
+    """Average monthly essential spending: the month every "months of emergency fund" figure counts.
+
+    An emergency fund is measured in months of essentials (the rules.yaml ``essential_categories``),
+    the definition the emergency-fund coaching skill sets its target in. Every surface that states
+    emergency-fund months or a 3-month emergency-fund target divides by this figure.
+    """
+    return sum(
+        int(entry.avg_monthly_cents)
+        for entry in category_spending_averages(
+            conn,
+            months=months,
+            as_of=as_of,
+            rules_path=rules_path,
+            use_type=use_type,
+        )
+        if entry.classification == "essential"
+    )

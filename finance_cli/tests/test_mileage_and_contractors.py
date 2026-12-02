@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import shlex
 import sqlite3
 import uuid
 from argparse import Namespace
@@ -8,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from finance_cli import contractor_tax_prep
+from finance_cli.__main__ import main
 from finance_cli.commands import biz_cmd
 from finance_cli.db import connect, initialize_database
 
@@ -737,3 +740,56 @@ def test_contractor_add_bad_tin_length(db_path: Path) -> None:
                 """,
                 (uuid.uuid4().hex,),
             )
+
+
+def _next_lines(report: str) -> list[str]:
+    return [line.removeprefix("Next: ") for line in report.splitlines() if line.startswith("Next: ")]
+
+
+def _run_printed(command: str, capsys) -> str:
+    assert main([*shlex.split(command)[1:], "--format", "cli"]) == 0, command
+    return capsys.readouterr().out
+
+
+def test_1099_report_walks_contract_labor_to_a_contractor_and_the_issued_form_on_file(db_path: Path, capsys) -> None:
+    with connect(db_path) as conn:
+        account_id = _seed_line11_dataset(conn)
+        payments = [_seed_txn(conn, account_id=account_id, amount_cents=-120_000, date_str=f"2025-0{month}-15",
+                              category_name="1099 Contract Labor") for month in (3, 6, 9)]
+        conn.commit()
+
+    report = _run_printed("finance_cli biz 1099-report --year 2025", capsys)
+    assert "WARNING: Unlinked Contract Labor spend: $3,600.00 across 3 transaction(s)" in report
+    assert _next_lines(report) == ["finance_cli biz contractor add --name '<contractor name>' --year 2025"]
+    assert main(["biz", "tax-package", "--year", "2025", "--format", "json"]) == 0
+    package = json.loads(capsys.readouterr().out)["data"]["contractor_summary"]
+    assert package["next_commands"] == _next_lines(report)
+
+    added = _run_printed(_next_lines(report)[0].replace("<contractor name>", "Ibrahim Castellano"), capsys)
+    with connect(db_path) as conn:
+        contractor_id = conn.execute("SELECT id FROM contractors").fetchone()[0]
+    assert f"Added contractor Ibrahim Castellano (individual), id {contractor_id}" in added
+    links = _next_lines(added)
+    assert links == [f"finance_cli biz contractor link --contractor-id {contractor_id} --transaction-id {txn}"
+                     for txn in payments]
+    for link in links:
+        _run_printed(link, capsys)
+
+    report = _run_printed("finance_cli biz 1099-report --year 2025", capsys)
+    assert "Ibrahim Castellano: no issued Form 1099-NEC or IRS receipt linked to their payments" in report
+    evidence = _next_lines(report)
+    assert evidence == [f"finance_cli txn evidence add --txn {payments[0]} --artifact <artifact_id> --kind other"]
+
+    with connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO agent_artifacts (id, sha256, rel_path, name, size_bytes, magic) VALUES (?, ?, ?, ?, ?, ?)",
+            ("artifact_iris", "a" * 64, "uploads/artifacts/iris.pdf", "irs_iris_receipt.pdf", 10, "application/pdf"),
+        )
+        conn.commit()
+    preview = _run_printed(evidence[0].replace("<artifact_id>", "artifact_iris"), capsys)
+    _run_printed(_next_lines(preview)[0].replace("<reason>", "the IRS receipt for the 1099-NEC I issued"), capsys)
+
+    report = _run_printed("finance_cli biz 1099-report --year 2025", capsys)
+    assert ("Ibrahim Castellano: issued-form document on file: irs_iris_receipt.pdf "
+            "(the document, not a filing CashNerd verified)") in report
+    assert _next_lines(report) == []

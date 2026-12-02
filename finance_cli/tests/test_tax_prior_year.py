@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from argparse import Namespace
+from pathlib import Path
 
 import pytest
 
@@ -94,6 +96,79 @@ def test_schema_and_crossfoot_failures_rejected(mutate):
     mutate(raw)
     with pytest.raises(ValidationError):
         prior.validate_extraction(raw, 2024)
+
+
+def test_import_names_every_unknown_field_with_the_fields_its_object_accepts(db_path, tmp_path, capsys):
+    raw = _document()
+    raw['business_code'] = '541920'
+    raw['extraction']['schedule_c_profit_cents'] = _line(940000, 3, 'Schedule C line 31')
+    raw['carryforwards'][0]['memo'] = 'from the worksheet'
+    path = tmp_path / 'unknown.json'
+    path.write_text(json.dumps(raw))
+    assert main(['tax', 'prior-year', 'import', '--year', '2024', '--from-json', str(path), '--format', 'cli']) == 1
+    output = capsys.readouterr()
+    report = output.out + output.err
+    assert ('top level: business_code; extraction: schedule_c_profit_cents; carryforwards[0]: memo') in report
+    for place in ('extraction document', 'extraction', 'carryforward'):
+        assert f"{place} accepts {', '.join(sorted(prior.IMPORT_FIELDS[place]))}" in report
+    assert 'All accepted fields: finance_cli tax prior-year import --help' in report
+
+
+def test_import_help_lists_the_fields_the_validator_accepts(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main(['tax', 'prior-year', 'import', '--help'])
+    assert exit_info.value.code == 0
+    text = capsys.readouterr().out
+    for place, fields in prior.IMPORT_FIELDS.items():
+        assert f"  {place} (" in text
+        assert ', '.join(sorted(fields)) in text
+    assert f"  carryforward item names: {', '.join(prior.ITEMS)}" in text
+
+
+def test_tax_prep_guide_lists_the_same_import_fields_as_help():
+    guide = (Path(__file__).resolve().parents[2] / 'docs' / 'tax' / 'TAX_PREP_WORKFLOW.md').read_text()
+    listed = {match['label']: match['names'].replace('`', '').split(', ') for match in re.finditer(
+        r'^\s*- (?P<label>[^`\n]+?): (?P<names>`[^`]+`(?:, `[^`]+`)*)$', guide, re.MULTILINE)}
+    expected = {label: names.split(', ') for label, names in (
+        line.strip().split(': ', 1) for line in prior.import_fields_help().splitlines())}
+    assert {label: listed.get(label) for label in expected} == expected
+    assert 'finance_cli/tax_prior_year.py' not in guide
+    assert 'tax_prior_year.ITEMS' not in guide
+
+
+def _import_cli(tmp_path, raw, *extra):
+    path = tmp_path / f'extraction-{len(list(tmp_path.iterdir()))}.json'
+    path.write_text(json.dumps(raw))
+    return main(['tax', 'prior-year', 'import', '--year', '2024', '--from-json', str(path), '--format', 'cli', *extra])
+
+
+def test_import_takes_taxable_income_alone_and_names_the_worksheet_lines_it_lacks(db_path, tmp_path, capsys):
+    raw = _document()
+    raw['extraction']['taxable_income_cents'] = _line(3900000, 1, 'Form 1040 line 15')
+    assert _import_cli(tmp_path, raw) == 0
+    assert 'taxable_income_cents' in capsys.readouterr().out
+
+    raw['extraction']['schedule_d_line_7_cents'] = _line(-120000, 4, 'Schedule D line 7')
+    assert _import_cli(tmp_path, raw) == 1
+    output = capsys.readouterr()
+    assert ('The capital loss carryover worksheet uses schedule_d_line_7_cents, schedule_d_line_15_cents, '
+            'schedule_d_line_21_cents and taxable_income_cents together; missing: schedule_d_line_15_cents, '
+            'schedule_d_line_21_cents') in output.out + output.err
+
+
+def test_a_simplified_method_return_derives_no_form_8829_ratio(db_path, tmp_path, capsys):
+    raw = _document()
+    assert _import_cli(tmp_path, raw) == 0
+    assert 'derived TY2025 home_office.prior_8829_ratio_bp: 1500 bp (Form 8829 Part I, lines 1-3)' in capsys.readouterr().out
+
+    raw['form_set'] = ['1040', 'Schedule C']
+    raw['extraction'].pop('home_office_8829_cents')
+    assert _import_cli(tmp_path, raw) == 0
+    assert 'prior_8829_ratio_bp' not in capsys.readouterr().out
+    assert _import_cli(tmp_path, raw, '--commit', '--reason', 'my 2024 return') == 0
+    capsys.readouterr()
+    with connect(db_path) as conn:
+        assert tax_profile.get_fact(conn, 2025, 'home_office.prior_8829_ratio_bp') is None
 
 
 @pytest.mark.parametrize('handler,command', [
@@ -192,6 +267,43 @@ def test_agi_hidden_in_show_and_revealed_only_explicitly(db_path, extracted):
         assert shown['data']['prior_return']['extraction']['agi_cents']['value'] == 5123400
 
 
+def test_import_cli_report_says_what_it_would_record(db_path, extracted, capsys):
+    command = ['tax', 'prior-year', 'import', '--year', '2024', '--from-json', str(extracted), '--format', 'cli']
+    assert main(command) == 0
+    report = capsys.readouterr().out
+    assert 'tax prior-year import: preview; no changes written (4 ledger row(s)).' in report
+    assert 'TY2024 return feeding TY2025 (would record): forms 1040, 8829; filing status single; standard; not confirmed by the user' in report
+    assert '    home_office_8829_cents: $1,200.00 (p5: Form 8829 line 43)' in report
+    assert '    business_area_sqft: 150 (p5: Form 8829 line 1)' in report
+    assert 'AGI, total income and adjustments to income are hidden; add --reveal to show them' in report
+    assert '51,234' not in report and '52,234' not in report and 'agi_cents' not in report
+    assert '  carryforwards into TY2025: 2' in report
+    assert '    nol_federal US-FED into TY2025: $2,500.00 (INF, unconfirmed; cite PDF p7 NOL worksheet)' in report
+    assert '    home_office_8829 US-FED into TY2025: $1,200.00 (SRC, unconfirmed; cite PDF p5: Form 8829 line 43)' in report
+    assert '  derived TY2025 home_office.prior_8829_ratio_bp: 1500 bp (Form 8829 Part I, lines 1-3)' in report
+    assert f"  source PDF sha256 {'ab' * 32}; no indexed artifact holds it; index it: finance_cli agent artifact put" in report
+    assert f"Next: finance_cli tax prior-year import --year 2024 --from-json {extracted} --commit --reason <reason>" in report
+
+    # --reveal shows AGI in the report and in the JSON output, as `show --reveal` does; never in the journal.
+    assert main([*command, '--reveal']) == 0
+    assert '    agi_cents: $51,234.00 (p1: Form 1040 line 11)' in capsys.readouterr().out
+    assert main(command[:-2] + ['--reveal']) == 0
+    assert json.loads(capsys.readouterr().out)['data']['prior_return']['agi_cents'] == 5123400
+
+    with connect(db_path) as conn:
+        conn.execute("INSERT INTO agent_artifacts (id, sha256, rel_path, name, size_bytes, magic, producer) "
+                     "VALUES ('art_1', ?, 'a/return.pdf', 'return-2024.pdf', 10, 'pdf', 'user')", ('ab' * 32,))
+        conn.commit()
+    assert main([*command, '--commit', '--reason', 'import TY2024 return']) == 0
+    report = capsys.readouterr().out
+    assert 'tax prior-year import: committed (4 ledger row(s)).' in report and '(recorded):' in report
+    assert f"source PDF sha256 {'ab' * 32}; held by indexed artifact(s) art_1" in report
+    assert '  recorded as tprior_' in report and 'Next:' not in report
+    with connect(db_path) as conn:
+        journal = ' '.join(row[0] or '' for row in conn.execute('SELECT new_json FROM ledger_batch_rows'))
+    assert '5123400' not in journal
+
+
 def test_cli_preview_commit_show_and_prep_gate(db_path, extracted, capsys):
     command = ['tax', 'prior-year', 'import', '--year', '2024', '--from-json', str(extracted)]
     assert main(command) == 0
@@ -205,11 +317,22 @@ def test_cli_preview_commit_show_and_prep_gate(db_path, extracted, capsys):
     assert 'agi_cents' not in hidden and '5123400' not in hidden
     assert main(['tax', 'prior-year', 'show', '--year', '2024', '--reveal']) == 0
     assert json.loads(capsys.readouterr().out)['data']['prior_return']['agi_cents'] == 5123400
+    assert main(['tax', 'prior-year', 'show', '--year', '2024', '--format', 'cli']) == 0
+    report = capsys.readouterr().out
+    assert 'TY2024 return (feeds TY2025): imported' in report and 'forms 1040, 8829' in report
+    assert 'carryforwards into TY2025:' in report
+    assert '51,234' not in report and 'AGI' not in report
     with connect(db_path) as conn:
+        # The import serves TY2025 (the year being prepared); TY2024's own prep mode does not gate it.
         tax_profile.set_fact(conn, 2024, 'prep.mode', 'readiness')
+    assert main(command) == 0
+    capsys.readouterr()
+    with connect(db_path) as conn:
+        tax_profile.set_fact(conn, 2025, 'prep.mode', 'readiness')
     assert main(command) == 1
     output = capsys.readouterr()
     assert 'prep_mode_required' in output.out + output.err
+    assert 'tax prep enable --year 2025' in output.out + output.err
 
 
 def test_mcp_dispatch_reaches_real_gated_import(db_path, extracted):
@@ -220,7 +343,7 @@ def test_mcp_dispatch_reaches_real_gated_import(db_path, extracted):
         data = handler(_args(from_json=str(extracted)), conn)['data']
         assert data['would_change'] == 4
         assert data.get('implemented') is not False
-        tax_profile.set_fact(conn, 2024, 'prep.mode', 'readiness')
+        tax_profile.set_fact(conn, 2025, 'prep.mode', 'readiness')
         with pytest.raises(ValidationError) as error:
             handler(_args(from_json=str(extracted)), conn)
         assert error.value.error_code == 'prep_mode_required'

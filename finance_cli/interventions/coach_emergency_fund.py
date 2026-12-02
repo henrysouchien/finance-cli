@@ -19,7 +19,7 @@ from typing import Any
 
 from ..commands.common import fmt_dollars
 from ..models import cents_to_dollars
-from ..spending_analysis import category_spending_averages
+from ..spending_analysis import essential_monthly_cents
 from .context import InterventionContext
 from .helpers import complete_month_keys, income_baseline, monthly_income
 from .registry import (
@@ -197,44 +197,28 @@ def _account_sum_as_of_cents(
     return total, accounts_with_snapshots
 
 
-def _essential_monthly_cents(
-    conn: sqlite3.Connection,
-    *,
-    as_of: date | None = None,
-    months: int = 3,
-    rules_path: Path | None = None,
-) -> int:
-    categories = category_spending_averages(
-        conn,
-        months=months,
-        as_of=as_of,
-        rules_path=rules_path,
-    )
-    return sum(
-        int(entry.avg_monthly_cents)
-        for entry in categories
-        if entry.classification == "essential"
-    )
-
-
 def _net_flow_cents(
     conn: sqlite3.Connection,
     *,
     start_date: date,
     end_date: date,
 ) -> int:
-    """Net cash flow = income - non-payment expense over an inclusive window."""
+    """Net cash flow = income - non-payment expense over an inclusive window.
+
+    An uncategorized outflow is spending like any other: it counts, as it does in the month's
+    spending total.
+    """
     row = conn.execute(
         """
         SELECT COALESCE(SUM(
                  CASE
                    WHEN c.is_income = 1 AND t.amount_cents > 0 THEN t.amount_cents
-                   WHEN c.is_income = 0 AND t.is_payment = 0 AND t.amount_cents < 0 THEN t.amount_cents
+                   WHEN COALESCE(c.is_income, 0) = 0 AND t.is_payment = 0 AND t.amount_cents < 0 THEN t.amount_cents
                    ELSE 0
                  END
                ), 0) AS net_cents
           FROM transactions t
-          JOIN categories c ON c.id = t.category_id
+          LEFT JOIN categories c ON c.id = t.category_id
          WHERE t.is_active = 1
            AND t.date >= ?
            AND t.date <= ?
@@ -258,7 +242,7 @@ def _liquidity_check(
     conn: sqlite3.Connection,
     ctx: InterventionContext,
 ) -> _LiquidityCheck | None:
-    essential_now = _essential_monthly_cents(
+    essential_now = essential_monthly_cents(
         conn,
         as_of=ctx.now.date(),
         rules_path=ctx.rules_path,
@@ -282,7 +266,7 @@ def _liquidity_check(
             essential_now_cents=essential_now,
             essential_prior_cents=0,
         )
-    essential_prior = _essential_monthly_cents(
+    essential_prior = essential_monthly_cents(
         conn,
         as_of=prior_month_end,
         rules_path=ctx.rules_path,
@@ -428,7 +412,7 @@ def evaluate_cash_flow_surplus_no_savings(
     # pattern owns the surplus window and this pattern must defer. Share
     # ctx.rules_path with the savings-goal evaluator so both gates derive
     # the same essentials denominator under user-customized rules.
-    essential = _essential_monthly_cents(
+    essential = essential_monthly_cents(
         conn,
         as_of=ctx.now.date(),
         rules_path=ctx.rules_path,

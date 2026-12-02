@@ -461,6 +461,8 @@ def test_boot_warm_entry_launches_web_warm_under_launched_settings(tmp_path: Pat
         assert events["user_runtime_boot.py"]["mode"] == "warm", events
         assert events["uvicorn"]["mode"] == "warm", events
     finally:
+        # Reap an exited boot first: macOS answers EPERM, not ESRCH, for a group left holding only its zombie leader.
+        child.process.poll()
         try:
             os.killpg(child.process.pid, signal.SIGKILL)
         except ProcessLookupError:

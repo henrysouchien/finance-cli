@@ -9,6 +9,7 @@ from finance_cli.onboarding_contract import (
     connect_phase_complete,
     is_fully_onboarded,
     is_gate_open,
+    onboarding_signals,
     sanitize_profile,
 )
 
@@ -245,6 +246,23 @@ def test_is_fully_onboarded_back_compat_wiped(tmp_path: Path) -> None:
     with connect(db_path) as conn:
         assert is_fully_onboarded(conn, {"complete": True}) is False
         assert is_gate_open(conn, {"complete": True}) is False
+
+
+def test_months_of_history_counts_months_with_data_not_the_span(tmp_path: Path) -> None:
+    """January, February 2025 and November 2026: three months of history, not the 22 between them."""
+    db_path = _init_db(tmp_path)
+    with connect(db_path) as conn:
+        _add_account(conn)
+        for index, day in enumerate(("2025-01-10", "2025-02-10", "2026-11-10")):
+            conn.execute(
+                "INSERT INTO transactions (id, account_id, date, description, amount_cents, source, is_active) "
+                "VALUES (?, 'acct_1', ?, 'Coffee', -500, 'manual', 1)",
+                (f"txn_{index}", day),
+            )
+        signals = onboarding_signals(conn)
+
+    assert signals["months_of_history"] == 3
+    assert (signals["first_transaction_date"], signals["latest_transaction_date"]) == ("2025-01-10", "2026-11-10")
 
 
 def test_sanitize_profile_allowlist() -> None:

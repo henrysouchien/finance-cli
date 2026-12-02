@@ -16,6 +16,7 @@ from finance_cli.exceptions import NotFoundError, ValidationError
 from ..categorizer import normalize_description
 from ..importers import import_csv, import_income_csv
 from ..ledger_guard import (
+    require_reason,
     STALE_PLAN,
     LedgerPlan,
     LedgerRowChange,
@@ -35,8 +36,10 @@ from ..use_type_plan import (
     _table_exists,
     build_use_type_plan,
     make_decision,
+    use_type_applies_sql,
 )
 from ..user_rules import load_rules, match_keyword_rule
+from .. import txn_evidence
 from .account_cmd import _fetch_account_or_raise
 from .common import fmt_dollars, get_category_id_by_name, today_iso, txn_row_to_dict
 
@@ -122,7 +125,8 @@ def register(subparsers, format_parent) -> None:
     p_list.add_argument(
         "--use-type",
         dest="use_type",
-        help="Filter by use_type: Business, Personal, or NULL (unclassified)",
+        help="Filter by use_type: Business, Personal, or NULL (unclassified); card payments and matched "
+        "transfer legs have no use type and are not listed",
     )
     p_list.add_argument("--source", help="Only transactions from this source (plaid, csv_import, manual, ...)")
     p_list.add_argument(
@@ -141,7 +145,7 @@ def register(subparsers, format_parent) -> None:
     )
     p_list.add_argument(
         "--fields",
-        help="Comma-separated fields to return, e.g. id,date,description,amount_cents,use_type,inactive_reason",
+        help=f"Comma-separated fields to return, any of: {', '.join(_LIST_FIELD_CHOICES)}",
     )
     p_list.add_argument("--ids", help="Comma-separated transaction ids")
     p_list.add_argument("--ids-file", dest="ids_file", help="JSON list or newline-separated file of transaction ids")
@@ -193,7 +197,8 @@ def register(subparsers, format_parent) -> None:
     p_sut = txn_sub.add_parser(
         "set-use-type",
         parents=[format_parent],
-        help="Preview or commit use_type edits on existing transactions (undoable)",
+        help="Preview or commit use_type edits on existing transactions (undoable); filters select the rows "
+        "`txn list --use-type` shows (never card payments or matched transfer legs)",
     )
     p_sut.add_argument("--ids", help="Comma-separated transaction ids")
     p_sut.add_argument("--ids-file", dest="ids_file", help="JSON list or newline-separated file of transaction ids")
@@ -288,6 +293,8 @@ def register(subparsers, format_parent) -> None:
         help="The account type for rows without an Account Type column",
     )
     p_import.set_defaults(func=handle_import, command_name="txn.import")
+
+    txn_evidence.register(txn_sub, format_parent)
 
     p_transfers = txn_sub.add_parser(
         "transfers",
@@ -419,6 +426,7 @@ def handle_list(args, conn: sqlite3.Connection) -> dict[str, Any]:
         params.append(args.account_id)
     if args.use_type is not None and str(args.use_type).strip():
         parsed_use_type = _parse_use_type(args.use_type)
+        where.append(use_type_applies_sql(conn))
         if parsed_use_type is None:
             where.append("t.use_type IS NULL")
         else:
@@ -444,8 +452,10 @@ def handle_list(args, conn: sqlite3.Connection) -> dict[str, Any]:
     if requested_fields is None:
         selected_fields = _VERBOSE_FIELDS if args.verbose else _DEFAULT_FIELDS
     else:
-        # amount_cents feeds the totals; date/description feed the cli_report.
-        needed = {*(field for field in requested_fields if field in _VERBOSE_FIELDS), "amount_cents", "date", "description"}
+        # amount_cents feeds the totals; id/date/description feed the cli_report.
+        needed = {
+            *(field for field in requested_fields if field in _VERBOSE_FIELDS), "id", "amount_cents", "date", "description",
+        }
         selected_fields = tuple(field for field in _VERBOSE_FIELDS if field in needed)
     select_clause = ", ".join(f"t.{field}" for field in selected_fields)
     where_sql = f"WHERE {' AND '.join(where)}" if where else ""
@@ -476,17 +486,24 @@ def handle_list(args, conn: sqlite3.Connection) -> dict[str, Any]:
     returned_count = len(txns)
     has_more = args.offset + returned_count < total_count
 
+    # Every row the query returned (``--limit`` bounds it), so the count below is the count shown.
     cli_lines = []
-    for row in txns[:50]:
+    for row in txns:
         desc = (row.get("description") or "")[:22].ljust(22)
         cat = (row.get("category_name") or "\u2014")[:16].ljust(16)
         amt = fmt_dollars(abs(row["amount"]))
         sign = "-" if row["amount"] < 0 else ""
-        cli_lines.append(f"{row['date']}  {desc}  {cat}  {sign}{amt:>10s}")
+        # The id is what every follow-up command (`txn categorize <id>`, `--ids`) takes.
+        cli_lines.append(f"{row['id']}  {row['date']}  {desc}  {cat}  {sign}{amt:>10s}")
     cli_report = "\n".join(cli_lines) if cli_lines else "No transactions"
 
     if txns:
         cli_report = f"{cli_report}\nreturned={returned_count} total={total_count}"
+        if has_more:
+            cli_report += (
+                f"; the next rows: the same command with --offset {args.offset + returned_count}"
+                f" (or a higher --limit)"
+            )
 
     output_txns = (
         txns if requested_fields is None else [{field: txn[field] for field in requested_fields} for txn in txns]
@@ -527,10 +544,16 @@ def handle_show(args, conn: sqlite3.Connection) -> dict[str, Any]:
         raise NotFoundError(f"Transaction {args.id} not found")
 
     txn = txn_row_to_dict(row)
+    evidence = txn_evidence.linked_evidence(conn, txn["id"])
     return {
-        "data": {"transaction": txn},
+        "data": {"transaction": txn, "evidence": evidence},
         "summary": {"total_transactions": 1, "total_amount": txn["amount"]},
-        "cli_report": f"{txn['id']} | {txn['date']} | {txn['description']} | {txn['amount']:.2f}",
+        "cli_report": "\n".join(
+            [
+                f"{txn['id']} | {txn['date']} | {txn['description']} | {txn['amount']:.2f}",
+                *txn_evidence.evidence_lines(txn["id"], evidence),
+            ]
+        ),
     }
 
 
@@ -865,15 +888,6 @@ def _parse_list_fields(value: Any) -> list[str] | None:
     return fields
 
 
-_PLACEHOLDER_REASONS = frozenset({"...", "<reason>"})
-
-
-def _reject_placeholder_reason(reason: Any) -> None:
-    """A copied hint placeholder is not a reason; refuse it where --commit needs a real one."""
-    if reason is not None and str(reason).strip().strip("\"'") in _PLACEHOLDER_REASONS:
-        raise ValidationError(f"--reason must describe the change, not the placeholder {str(reason).strip()!r}")
-
-
 def _split_ids(value: Any) -> list[str]:
     if value is None:
         return []
@@ -983,9 +997,7 @@ def _finish_use_type_plan(
             f"(e.g. {first['id']}, link {first['link_id']}); run "
             f'`txn transfers unlink {first["link_id"]} --commit --reason "..."` or pass --allow-transfer --reason "..."'
         )
-    if not plan.reason or not str(plan.reason).strip():
-        raise ValidationError("--reason is required for --commit")
-    _reject_placeholder_reason(plan.reason)
+    require_reason(plan.reason, message="--reason is required for --commit")
     if not plan.rows:
         if expect_plan is not None and expect_plan != plan.hash:
             raise ValueError(STALE_PLAN)
@@ -1273,7 +1285,8 @@ def _categorize_bulk(
             if single_txn_id is not None
             else _selector_flag_tokens(args, _CATEGORIZE_SELECTOR_FLAGS)
         )
-        tokens = ["finance_cli", "txn", "categorize", *selector_tokens]
+        # The command as the user ran it, --bulk included.
+        tokens = ["finance_cli", "txn", "categorize", *(["--bulk"] if getattr(args, "bulk", False) else []), *selector_tokens]
         if category is not None:
             tokens.extend(["--category", category["name"]])
         if use_type_given:
@@ -2179,40 +2192,96 @@ def _transfer_envelope(result: dict[str, Any], cli_report: str) -> dict[str, Any
 
 def _transfer_commit_check(args) -> bool:
     commit = bool(getattr(args, "commit", False))
-    if commit and not (getattr(args, "reason", None) and str(args.reason).strip()):
-        raise ValidationError("--commit requires --reason (reason is required for ledger commit)")
     if commit:
-        _reject_placeholder_reason(args.reason)
+        require_reason(getattr(args, "reason", None),
+                       message="--commit requires --reason (reason is required for ledger commit)")
     return commit
 
 
 def handle_transfers_detect(args, conn: sqlite3.Connection) -> dict[str, Any]:
     from ..transfer_pairs import detect_transfers
 
-    date_from = getattr(args, "date_from", None)
-    date_to = getattr(args, "date_to", None)
-    year = getattr(args, "year", None)
-    if year is not None:
-        date_from = date_from or f"{int(year):04d}-01-01"
-        date_to = date_to or f"{int(year):04d}-12-31"
     commit = _transfer_commit_check(args)
+    year = getattr(args, "year", None)
     result = detect_transfers(
         conn,
-        date_from,
-        date_to,
+        getattr(args, "date_from", None),
+        getattr(args, "date_to", None),
         commit=commit,
         reason=getattr(args, "reason", None),
         expect_plan=getattr(args, "expect_plan", None),
         surface=str(getattr(args, "surface", "cli") or "cli"),
+        year=int(year) if year is not None else None,
     )
     verb = "Committed" if commit else "Preview:"
-    report = (
+    lines = [
         f"{verb} transfer detection: {result['matched_count']} matched, {result['review_count']} for review "
         f"({result['would_change']} row(s))."
-    )
+    ]
+    lines.extend(_transfer_detect_lines(result, linked="Linked" if commit else "To link"))
     if result.get("next"):
-        report += f" Next: {result['next']}"
-    return _transfer_envelope(result, report)
+        lines.append(f"Next: {result['next']}")
+    return _transfer_envelope(result, "\n".join(lines))
+
+
+def _transfer_money(cents: int) -> str:
+    return f"{'-' if cents < 0 else '+'}${abs(cents) / 100:,.2f}"
+
+
+def _transfer_kind(kind: str) -> str:
+    return str(kind).replace("_", " ")
+
+
+# Why a detection is a question for the user, not a link (`transfer_pairs` review evidence ``reason``).
+_TRANSFER_REVIEW_WHY = {
+    "ambiguous_candidates": "more than one row could be the other side of this movement; link the right pair "
+                            "(txn transfers link) or reject it (txn transfers reject)",
+    "counterpart_not_ingested": "the description reads as a transfer, but no row for the other side is in the ledger "
+                                "(that account's statement may not be imported yet)",
+}
+
+
+def _transfer_detect_lines(result: dict[str, Any], *, linked: str) -> list[str]:
+    """The proposed links and review questions of a detection, each with its rows (date · description · amount ·
+    account), from the result's ``matched``, ``review``, ``unmatched`` and ``rows``."""
+    rows = result.get("rows") or {}
+
+    def row(txn_id: str) -> str:
+        txn = rows[txn_id]
+        return " · ".join([txn["date"], txn["description"], _transfer_money(int(txn["amount_cents"])), txn["account"]])
+
+    def payout(external: dict[str, Any]) -> str:
+        return f"payout {external['external_ref']} of ${int(external['amount_cents']) / 100:,.2f} arriving {external['date']}"
+
+    lines: list[str] = []
+    if result.get("matched"):
+        lines.append(f"{linked}:")
+    for link in result.get("matched") or []:
+        evidence = link["evidence"]
+        if link["leg_b_txn_id"]:
+            lines.append(f"  {_transfer_kind(link['kind'])} ({evidence.get('lag_days_apart', 0)} day(s) apart):")
+            lines.append(f"    out: {row(link['leg_a_txn_id'])}")
+            lines.append(f"    in:  {row(link['leg_b_txn_id'])}")
+        else:
+            lines.append(f"  {_transfer_kind(link['kind'])}: {payout(evidence['external'])}")
+            lines.append(f"    deposit: {row(link['leg_a_txn_id'])}")
+    if result.get("review"):
+        lines.append("For review:")
+    for link in result.get("review") or []:
+        evidence = link["evidence"]
+        reason = str(evidence.get("reason") or "")
+        subject = f"{payout(evidence['external'])}: " if evidence.get("external") else ""
+        lines.append(
+            f"  {_transfer_kind(link['kind'])}, {link['id']}: {subject}{_TRANSFER_REVIEW_WHY.get(reason, reason)}"
+        )
+        if evidence.get("pattern"):
+            lines.append(f"    matched the description pattern \"{evidence['pattern']}\"")
+        legs = [] if evidence.get("external") else [link["leg_a_txn_id"]]
+        legs += [str(cand["txn_id"]) for cand in evidence.get("candidates") or []]
+        lines.extend(f"    {row(txn_id)}" for txn_id in legs)
+    for leg in result.get("unmatched") or []:
+        lines.append(f"Not in the ledger: {payout(leg)} (no deposit of that amount within the lag window)")
+    return lines
 
 
 def handle_transfers_review(args, conn: sqlite3.Connection) -> dict[str, Any]:
@@ -2231,10 +2300,8 @@ def handle_transfers_link(args, conn: sqlite3.Connection) -> dict[str, Any]:
     dry_run = bool(getattr(args, "dry_run", False))
     if dry_run and getattr(args, "commit", False):
         raise ValidationError("--dry-run and --commit are mutually exclusive")
-    if not dry_run and not (getattr(args, "reason", None) and str(args.reason).strip()):
-        raise ValidationError("--reason is required")
     if not dry_run:
-        _reject_placeholder_reason(args.reason)
+        require_reason(getattr(args, "reason", None), message="--reason is required")
     result = link_transfer(
         conn,
         a=args.a,
@@ -2261,10 +2328,8 @@ def handle_transfers_reject(args, conn: sqlite3.Connection) -> dict[str, Any]:
     dry_run = bool(getattr(args, "dry_run", False))
     if dry_run and getattr(args, "commit", False):
         raise ValidationError("--dry-run and --commit are mutually exclusive")
-    if not dry_run and not (getattr(args, "reason", None) and str(args.reason).strip()):
-        raise ValidationError("--reason is required")
     if not dry_run:
-        _reject_placeholder_reason(args.reason)
+        require_reason(getattr(args, "reason", None), message="--reason is required")
     result = reject_transfer(
         conn,
         link_id=getattr(args, "link_id", None),

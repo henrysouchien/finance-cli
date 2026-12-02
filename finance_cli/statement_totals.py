@@ -114,6 +114,40 @@ def _evidence_label_text(figures: SummaryFigures, figure: str) -> str:
     return "" if _TRANSACTION_LINE_RE.match(text) else text
 
 
+_BANK_ACCOUNT_WORD_RE = re.compile(r"\b(savings|checking)\b")
+
+
+def _summary_lines(pages_text: Sequence[str] | str) -> list[str]:
+    """The statement's lines other than its transaction lines, normalized."""
+    return [
+        _normalize_label(line)
+        for page in _split_pages(pages_text)
+        for line in page.splitlines()
+        if not _TRANSACTION_LINE_RE.match(line)
+    ]
+
+
+def _names_another_account(line: str) -> bool:
+    """Payment and transfer lines name the account money moves to or from, not the statement's own."""
+    return any(marker in line for marker in ("pay", "autopay", "payment", "transfer"))
+
+
+def _bank_account_named(pages_text: Sequence[str] | str) -> str | None:
+    """``savings`` or ``checking`` when a bank statement's own text names exactly one of them, else None.
+
+    Read sentence by sentence: "Tax set-aside savings. This account does not pay interest." names a savings
+    account; a sentence about a payment or transfer names the other account.
+    """
+    named = {
+        match.group(1)
+        for line in _summary_lines(pages_text)
+        for sentence in line.split(". ")
+        if not _names_another_account(sentence)
+        for match in _BANK_ACCOUNT_WORD_RE.finditer(sentence)
+    }
+    return next(iter(named)) if len(named) == 1 else None
+
+
 def _infer_kind_from_summary(located: SummaryFigures, pages_text: Sequence[str] | str | None = None) -> str | None:
     """Infer the statement kind from located summary evidence when kind is unknown.
 
@@ -126,19 +160,10 @@ def _infer_kind_from_summary(located: SummaryFigures, pages_text: Sequence[str] 
     all_texts = " ".join(_evidence_label_text(located, figure) for figure in _FIGURES)
     if any(label in all_texts for label in _DEPOSITORY_LABELS):
         return "depository"
-    summary_lines = (
-        [
-            _normalize_label(line)
-            for page in _split_pages(pages_text)
-            for line in page.splitlines()
-            if not _TRANSACTION_LINE_RE.match(line)
-        ]
-        if pages_text is not None
-        else []
-    )
+    summary_lines = _summary_lines(pages_text) if pages_text is not None else []
     for line in summary_lines:
         # Payment and transfer instructions can name the funding bank account.
-        if any(marker in line for marker in ("pay", "autopay", "payment", "transfer")):
+        if _names_another_account(line):
             continue
         for marker in _DEPOSITORY_TEXT_MARKERS:
             if marker in line:
@@ -802,6 +827,9 @@ def tieout(
                 normalized_kind = "credit_card" if card_ok else "depository"
         expected, delta, status = _balance_roll(opening, closing, net_cents, normalized_kind, tolerance_cents)
         method = "printed_summary" if from_regex["opening"] and from_regex["closing"] else "model_verified"
+    if normalized_kind == "depository":
+        # A bank statement is the savings or checking account its own text names.
+        normalized_kind = _bank_account_named(pages) or normalized_kind
     computed_credits = sum(amount for amount in amounts if amount > 0)
     computed_debits = -sum(amount for amount in amounts if amount < 0)
     return TieoutResult(
@@ -971,6 +999,9 @@ def compute_statement_tieout(
             "section": section,
             "account_id": resolved_account,
             "period": batch["statement_period"],
+            # The statement's month: its period end, else (no printed period) its latest printed transaction, the
+            # same date that selects its year above.
+            "month": f"{period_end:%Y-%m}" if period_end else (latest_date[:7] or None),
             "kind": kind,
             "opening_cents": opening,
             "net_cents": net,
@@ -1028,6 +1059,26 @@ def compute_statement_tieout(
     }
 
 
+def statement_month_states(conn: sqlite3.Connection, year: int) -> dict[tuple[str, str], dict[str, Any]]:
+    """Each imported statement month as its tie-out records it: ``{(account_id, "YYYY-MM"): {...}}``.
+
+    The month is the statement's ``month`` (its period end, else its latest printed transaction). ``state`` is
+    ``reconciled`` when its committed rows roll the
+    statement's opening balance to its closing balance (``compute_statement_tieout`` ``matched``, the same check
+    ``tax sources mark --reconcile-method balance_roll`` validates), else ``acquired`` (imported, not tied);
+    ``statement`` is that tie-out row. Alternate imports of one month count as the best of them.
+    """
+    states: dict[tuple[str, str], dict[str, Any]] = {}
+    for statement in compute_statement_tieout(conn, year=year)["data"]["statements"]:
+        if statement["account_id"] is None or statement["month"] is None:
+            continue
+        key = (str(statement["account_id"]), statement["month"])
+        state = "reconciled" if statement["status"] == "matched" else "acquired"
+        if key not in states or (state == "reconciled" and states[key]["state"] != "reconciled"):
+            states[key] = {"state": state, "statement": statement}
+    return states
+
+
 __all__ = [
     "SETTINGS_KEY_SUMMARY_LABELS",
     "SETTINGS_KEY_TIEOUT_TOLERANCE",
@@ -1036,6 +1087,7 @@ __all__ = [
     "keep_not_in_statement",
     "load_summary_labels",
     "compute_statement_tieout",
+    "statement_month_states",
     "load_tieout_tolerance",
     "locate_summary",
     "rows_not_in_statement",

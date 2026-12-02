@@ -215,18 +215,25 @@ def list_facts(
 # ---------------------------------------------------------------------------
 
 
+# The ``health.premiums_paid`` value, shown in its intake question and in every refusal of a malformed one.
+PREMIUM_VALUE_SHAPE = (
+    '{"annual_cents": <PREMIUMS_PAID_CENTS>, "tie": {"txn_ids": ["<PREMIUM_TXN_ID>", ...]}} -- the premium payments '
+    'in the ledger; with none there, {"annual_cents": <PREMIUMS_PAID_CENTS>, "tie": {"attested": true}} is the '
+    "user's statement"
+)
+
+
 def _premium_intake_command(tax_year: int) -> str:
     return (
         f"finance_cli tax intake answer --year {tax_year} "
         "--facts '[{\"fact_key\":\"health.premiums_paid\","
-        "\"value\":{\"annual_cents\":...,\"tie\":{\"attested\":true}}}]' "
-        "--commit --reason ..."
+        "\"value\":{\"annual_cents\":<PREMIUMS_PAID_CENTS>,\"tie\":{\"txn_ids\":[\"<PREMIUM_TXN_ID>\"]}}}]'"
     )
 
 
 def _premium_error(tax_year: int, message: str, error_code: str) -> ValidationError:
     command = _premium_intake_command(tax_year)
-    exc = ValidationError(message, error_code=error_code, next_steps=[command])
+    exc = ValidationError(f"{message}. The value is {PREMIUM_VALUE_SHAPE}.", error_code=error_code, next_steps=[command])
     exc.next_command = command  # type: ignore[attr-defined]
     return exc
 
@@ -288,6 +295,40 @@ def premium_tie_problem(
     return None
 
 
+HOME_OFFICE_EXPENSES_KEY = "home_office.expenses"
+# Form 8829 tier of each standard expense; this mapping is the shape of `home_office.expenses`.
+HOME_OFFICE_EXPENSE_TIERS: dict[str, str] = {
+    "mortgage_interest": "otherwise_deductible", "property_taxes": "otherwise_deductible",
+    "casualty_losses": "otherwise_deductible", "depreciation": "depreciation",
+    "rent": "operating", "utilities": "operating", "insurance": "operating",
+    "repairs": "operating", "other": "operating",
+}
+HOME_OFFICE_EXPENSES_SHAPE = (
+    'an object {"<expense>": {"direct_cents": <integer cents>, "indirect_cents": <integer cents>}, ...} '
+    f"whose expense names are {', '.join(HOME_OFFICE_EXPENSE_TIERS)}; direct_cents is spent on the office alone, "
+    "indirect_cents on the whole home (the office share is taken by area); {} records that there are none"
+)
+
+
+def home_office_expense_problems(value: Any) -> list[str]:
+    """Every way a ``home_office.expenses`` value departs from its shape; empty when it is well formed."""
+    if not isinstance(value, dict):
+        return [f"{HOME_OFFICE_EXPENSES_KEY} must map expense names to direct_cents and indirect_cents"]
+    return [
+        f"{HOME_OFFICE_EXPENSES_KEY}.{name} must be a standard expense with nonnegative integer "
+        "direct_cents and indirect_cents"
+        for name, amounts in value.items()
+        if (name not in HOME_OFFICE_EXPENSE_TIERS or not isinstance(amounts, dict)
+            or any(type(amounts.get(key)) is not int or amounts[key] < 0 for key in ("direct_cents", "indirect_cents")))
+    ]
+
+
+def home_office_expenses_command(tax_year: int) -> str:
+    return (f"finance_cli tax intake answer --year {tax_year} "
+            f"--facts '[{{\"fact_key\":\"{HOME_OFFICE_EXPENSES_KEY}\",\"value\":<EXPENSES_JSON>}}]' "
+            "--commit --reason <reason>")
+
+
 def validate_fact_value(
     conn: sqlite3.Connection,
     tax_year: int,
@@ -315,6 +356,13 @@ def validate_fact_value(
         problem = premium_tie_problem(conn, value, evidence)
         if problem is not None:
             raise _premium_error(tax_year, problem[1], problem[0])
+    if fact_key == HOME_OFFICE_EXPENSES_KEY and status not in _VALUELESS_STATUSES:
+        if problems := home_office_expense_problems(value):
+            command = home_office_expenses_command(tax_year)
+            exc = ValidationError(f"{'; '.join(problems)}. The value is {HOME_OFFICE_EXPENSES_SHAPE}.",
+                                  error_code="invalid_home_office_expenses", next_steps=[command])
+            exc.next_command = command  # type: ignore[attr-defined]
+            raise exc
 
 
 # ---------------------------------------------------------------------------
@@ -548,7 +596,11 @@ def prep_ack_text() -> str:
 
 
 def prep_enable_command(tax_year: int) -> str:
-    return f"finance_cli tax prep enable --year {tax_year} --ack-version {ACK_VERSION_V1} --commit"
+    """The enable step, runnable as printed once the user has read and accepted ``prep_ack_text``."""
+    return (
+        f"finance_cli tax prep enable --year {tax_year} --ack-version {ACK_VERSION_V1} --commit "
+        "--reason 'user read and accepts the self-prep acknowledgement'"
+    )
 
 
 def prep_mode_enabled(conn: sqlite3.Connection, tax_year: int) -> bool:

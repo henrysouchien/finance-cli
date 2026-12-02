@@ -15,27 +15,27 @@ from .interventions import debt as _debt  # noqa: F401
 from .interventions import income as _income  # noqa: F401
 from .interventions import tax as _tax  # noqa: F401
 from .interventions.context import FallbackGoal, Goal, InterventionContext, build_context
+from .interventions.helpers import DISMISSAL_WINDOW
 from .interventions.registry import Intervention, InterventionAction, PATTERN_REGISTRY, RegisteredPattern
 from .models import cents_to_dollars
 from .skill_constants import NON_ACTIVATABLE_SKILLS
 
 
+# What the Dashboard draws: the hero, and under it the queued cards - the next items with an action,
+# the hero excluded. The page renders these lists as served.
 SURFACE_CAPS = {
     "dashboard": 1,
-    "action_queue": 5,
-    "agent_prompt": 3,
+    "action_queue": 3,
 }
 LOG_SURFACES = {"dashboard", "action_queue", "agent_prompt", "chat", "telegram", "email", "cli"}
-# A fire cools its pattern down, for the pattern's cooldown, only on later deliveries of its own class:
-# a push surface (delivered without the user asking) does not push the same item again, and the chat
-# prompt does not carry the same item every turn. The surfaces the user opens - the Dashboard hero and
-# action queue - and reads that deliver nothing (`interventions list`, skill recommendations) belong to
-# no class: they rank on the ledger plus the user's dismissals and mutes, so no chat turn, push or
-# reminder changes them. A delivery's class comes from its surface (`evaluate_for_surface`).
-FIRE_COOLDOWN_CLASSES: tuple[frozenset[str], ...] = (
-    frozenset({"telegram", "email"}),
-    frozenset({"agent_prompt", "chat"}),
-)
+# A fire cools its pattern down, for the pattern's cooldown, only on later push deliveries (delivered
+# without the user asking): a push surface does not push the same item again. Everything the user
+# opens or asks - the Dashboard hero and action queue, every chat turn's prompt block and the chat's
+# `interventions_get` tool, `interventions list`, skill recommendations - belongs to no class: it ranks
+# on the ledger plus the user's dismissals and mutes, so chat and the Dashboard name the same items on
+# every turn and no chat turn, push or reminder changes them. A delivery's class comes from its surface
+# (`evaluate_for_surface`).
+FIRE_COOLDOWN_CLASSES: tuple[frozenset[str], ...] = (frozenset({"telegram", "email"}),)
 
 
 def fire_cooldown_surfaces(delivery_surface: str | None) -> frozenset[str]:
@@ -50,12 +50,16 @@ class EngineResult:
     context: InterventionContext
 
     def get_for_surface(self, surface: str) -> tuple[Intervention, ...]:
-        if surface not in SURFACE_CAPS:
-            raise ValueError(f"Unknown surface: {surface}")
-        interventions = self.interventions
+        if surface == "dashboard":
+            return self.interventions[: SURFACE_CAPS["dashboard"]]
         if surface == "action_queue":
-            interventions = tuple(item for item in interventions if item.action is not None)
-        return interventions[: SURFACE_CAPS[surface]]
+            hero = {item.pattern_id for item in self.get_for_surface("dashboard")}
+            queued = (item for item in self.interventions if item.action is not None and item.pattern_id not in hero)
+            return tuple(queued)[: SURFACE_CAPS["action_queue"]]
+        if surface == "agent_prompt":
+            # Chat is given what the Dashboard shows: its hero, then its queued cards (rank order).
+            return self.get_for_surface("dashboard") + self.get_for_surface("action_queue")
+        raise ValueError(f"Unknown surface: {surface}")
 
 
 def _select_goal(ctx: InterventionContext) -> Goal | FallbackGoal:
@@ -65,14 +69,38 @@ def _select_goal(ctx: InterventionContext) -> Goal | FallbackGoal:
     return ctx.fallback_goal
 
 
+def _goal_remaining_cents(goal: Goal | FallbackGoal) -> int | None:
+    """What is left to the goal's target from its current value (None when either is unknown)."""
+    if goal.target_cents is None or goal.target_cents <= 0 or goal.current_cents is None:
+        return None
+    if isinstance(goal, Goal) and goal.direction == "down":
+        return goal.current_cents - goal.target_cents
+    return goal.target_cents - goal.current_cents
+
+
 def _goal_weeks_delta(ctx: InterventionContext, goal_delta_cents: int) -> int | None:
+    """How many weeks sooner (or later) `goal_delta_cents` puts the goal: the amount over the weekly saving pace.
+
+    None when the goal is already met or its distance is unknown, and without a positive saving pace (a goal
+    that is not growing is not reached any number of weeks sooner). A gain is never worth more weeks than
+    remain to the goal: it counts only up to the distance left.
+    """
     if int(goal_delta_cents) == 0:
         return None
-    goal = _select_goal(ctx)
-    target_cents = goal.target_cents
-    if target_cents is None or target_cents <= 0:
+    remaining_cents = _goal_remaining_cents(_select_goal(ctx))
+    if remaining_cents is None or remaining_cents <= 0:
         return None
-    return max(1, int(round((abs(int(goal_delta_cents)) / target_cents) * 52)))
+    monthly_saving_cents = ctx.monthly_saving_cents
+    if monthly_saving_cents is None or monthly_saving_cents <= 0:
+        return None
+    amount_cents = abs(int(goal_delta_cents))
+    if goal_delta_cents > 0:
+        amount_cents = min(amount_cents, remaining_cents)
+    return max(1, int(round(amount_cents * 52 / (monthly_saving_cents * 12))))
+
+
+def _weeks_text(weeks: int) -> str:
+    return "1 week" if weeks == 1 else f"{weeks} weeks"
 
 
 def _render_tier4_ladder(ctx: InterventionContext, goal_delta_cents: int) -> tuple[str | None, bool, str | None]:
@@ -80,28 +108,29 @@ def _render_tier4_ladder(ctx: InterventionContext, goal_delta_cents: int) -> tup
     goal = _select_goal(ctx)
     if weeks is None:
         return None, isinstance(goal, FallbackGoal), None if isinstance(goal, FallbackGoal) else goal.id
+    weeks_text = _weeks_text(weeks)
     if isinstance(goal, FallbackGoal):
         if goal_delta_cents < 0:
             return (
                 f"If you're aiming at a 3-month emergency fund (~{fmt_dollars(cents_to_dollars(goal.target_cents))}), "
-                f"this puts about {weeks} weeks of progress at risk.",
+                f"this puts about {weeks_text} of progress at risk.",
                 True,
                 None,
             )
         return (
             f"If you're aiming at a 3-month emergency fund (~{fmt_dollars(cents_to_dollars(goal.target_cents))}), "
-            f"that's {weeks} weeks faster. Want me to lock that as your goal?",
+            f"that's {weeks_text} faster. Want me to lock that as your goal?",
             True,
             None,
         )
     if goal_delta_cents < 0:
         return (
-            f"That's about {weeks} weeks further from {goal.name}.",
+            f"That's about {weeks_text} further from {goal.name}.",
             False,
             goal.id,
         )
     return (
-        f"That's about {weeks} weeks faster to {goal.name}.",
+        f"That's about {weeks_text} faster to {goal.name}.",
         False,
         goal.id,
     )
@@ -126,7 +155,7 @@ def _enforce_anti_patterns(
         return False
 
     recent_dismissal = ctx.recent_dismissals.get(intervention.pattern_id)
-    if recent_dismissal is not None and recent_dismissal > (ctx.now - timedelta(days=30)):
+    if recent_dismissal is not None and recent_dismissal > (ctx.now - DISMISSAL_WINDOW):
         return False
 
     if registered.context_check is not None and not registered.context_check(ctx):
@@ -171,40 +200,6 @@ def _apply_tier4_ladders(ctx: InterventionContext, interventions: Iterable[Inter
     return result
 
 
-def _render_accelerator_suggestion(ctx: InterventionContext, peer: Intervention | None) -> str:
-    if peer is None:
-        return ""
-    goal_delta_cents = _goal_ladder_delta_cents(peer)
-    if goal_delta_cents <= 0:
-        return ""
-    weeks = _goal_weeks_delta(ctx, goal_delta_cents)
-    amount = fmt_dollars(cents_to_dollars(goal_delta_cents))
-    if weeks is None:
-        return f"The fastest lever right now is another {amount} of impact."
-    return f"The fastest lever right now is another {amount} of impact, about {weeks} weeks faster."
-
-
-def _enrich_c5_accelerator(ctx: InterventionContext, interventions: tuple[Intervention, ...]) -> tuple[Intervention, ...]:
-    peer = next(
-        (
-            item
-            for item in interventions
-            if item.pattern_id != "C-5" and any(tier in (1, 2) for tier in item.tiers)
-        ),
-        None,
-    )
-    enriched: list[Intervention] = []
-    for intervention in interventions:
-        if intervention.pattern_id != "C-5":
-            enriched.append(intervention)
-            continue
-        suggestion = _render_accelerator_suggestion(ctx, peer)
-        headline = intervention.headline.replace("{accelerator_suggestion}", suggestion).strip()
-        headline = " ".join(headline.split())
-        enriched.append(replace(intervention, headline=headline))
-    return tuple(enriched)
-
-
 def run_engine(
     conn: sqlite3.Connection,
     *,
@@ -230,7 +225,6 @@ def run_engine(
             continue
         candidates.append(candidate)
     ranked = rank_interventions(_apply_tier4_ladders(ctx, candidates))
-    ranked = _enrich_c5_accelerator(ctx, ranked)
     return EngineResult(generated_at=ctx.now, interventions=ranked, context=ctx)
 
 

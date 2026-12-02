@@ -93,10 +93,14 @@ def test_naming_and_magic_verify(tmp_path: Path, db_path: Path, capsys) -> None:
     duplicate.write_bytes(january.read_bytes())
     bad_name = _pdf(folder, "citi_1234_stmt_2025_january.pdf", "month must be numeric")
 
+    # Scan and verify apply one acceptance rule: a file it refuses is left out by both, with the same reason.
     manifest = scan_manifest(folder, year=YEAR)
-    assert bad_name.name not in [entry["path"] for entry in manifest["entries"]]
-    assert [finding["file"] for finding in manifest["not_included"]] == [bad_name.name]
-    assert "rename to {institution}_{last4|none}_" in manifest["not_included"][0]["reason"]
+    assert {entry["path"] for entry in manifest["entries"]} == {january.name, duplicate.name}
+    reasons = {finding["file"]: finding["reason"] for finding in manifest["not_included"]}
+    assert set(reasons) == {bad_name.name, html.name, small.name}
+    assert "rename to {institution}_{last4|none}_" in reasons[bad_name.name]
+    assert "not a PDF" in reasons[html.name]
+    assert "under the 5120-byte minimum" in reasons[small.name]
     assert (folder / "manifest.json").is_file()
     january_entry = next(entry for entry in manifest["entries"] if entry["path"] == january.name)
     assert january_entry["institution_key"] == "Citi"
@@ -110,18 +114,25 @@ def test_naming_and_magic_verify(tmp_path: Path, db_path: Path, capsys) -> None:
     assert all(not Path(entry["path"]).is_absolute() for entry in manifest["entries"] if entry.get("path"))
 
     report = verify_manifest(folder, year=YEAR)
-    assert report["ok"] is False
+    assert report["not_included"] == manifest["not_included"]
     assert report["naming_errors"] == []
-    assert [finding["file"] for finding in report["not_included"]] == [bad_name.name]
-    assert html.name in report["magic_errors"]
-    assert small.name in report["magic_errors"]
-    assert january.name not in report["naming_errors"]
-    assert january.name not in report["magic_errors"]
+    assert report["magic_errors"] == []
+    assert report["ok"] is False
     assert any(
         group["sha256"] == january_entry["sha256"]
         and {january.name, duplicate.name} <= set(group["paths"])
         for group in report["duplicate_shas"]
     )
+
+    # A manifest written before the rule held (or by hand) lists a refused file: verify refuses it by the same rule.
+    stale = {**january_entry, "path": small.name, "period": "2025-03", "magic_ok": False,
+             "sha256": hashlib.sha256(small.read_bytes()).hexdigest(), "size": small.stat().st_size}
+    stale.pop("sections", None)
+    manifest["entries"].append(stale)
+    _save_manifest(folder, manifest)
+    refused = verify_manifest(folder, year=YEAR)
+    assert refused["magic_errors"] == [small.name]
+    assert f"{small.name}: {reasons[small.name]}" in refused["errors"]
 
     with pytest.raises(ValidationError):
         scan_manifest(folder, year=YEAR, method="not_an_acquisition_method", write_file=False)
@@ -139,6 +150,16 @@ def test_naming_and_magic_verify(tmp_path: Path, db_path: Path, capsys) -> None:
     context = payload["context"]
     for key in ("ok", "errors", "warnings", "missing_periods", "duplicate_shas", "naming_errors", "magic_errors", "not_included"):
         assert context[key] == invalid_method[key]
+    rescan = f"finance_cli ingest manifest scan --dir {folder} --year {YEAR}"
+    assert payload["next_steps"] == [rescan]
+
+    # The CLI refusal names every failing file with its rule and fix, then the command that rebuilds the manifest.
+    code = main(["ingest", "manifest", "verify", "--dir", str(folder), "--format", "cli"])
+    out = capsys.readouterr().out
+    assert code != 0
+    assert f"- {small.name}: PDF is {small.stat().st_size} bytes, under the 5120-byte minimum" in out
+    assert f"{january.name}: Invalid method" in out
+    assert f"Next: {rescan}" in out
 
 
 def test_missing_period_detection(tmp_path: Path) -> None:
@@ -543,10 +564,16 @@ def test_csv_receipts_require_nonempty_utf8(tmp_path: Path, content: bytes, vali
     csv = folder / "citi_1234_stmt_2025_01.csv"
     csv.write_bytes(content)
     manifest = scan_manifest(folder, year=YEAR)
-    assert manifest["entries"][0]["magic_ok"] is valid
     report = verify_manifest(folder, year=YEAR)
-    assert report["ok"] is valid
-    assert (csv.name in report["magic_errors"]) is not valid
+    assert report["ok"] is True
+    if valid:
+        assert manifest["entries"][0]["magic_ok"] is True
+        assert report["not_included"] == []
+    else:
+        assert manifest["entries"] == []
+        assert [finding["file"] for finding in manifest["not_included"]] == [csv.name]
+        assert "export it again" in manifest["not_included"][0]["reason"]
+        assert report["not_included"] == manifest["not_included"]
 
 
 @pytest.mark.parametrize("escape", ["parent", "absolute", "symlink"])
@@ -789,6 +816,52 @@ def test_sync_evidence_repeats_files_the_manifest_does_not_hold(tmp_path: Path, 
     assert [finding["file"] for finding in preview["not_included"]] == [stray.name]
 
 
+def test_sync_evidence_matches_registered_names_and_lists_unmatched_files(
+    tmp_path: Path, db_path: Path, capsys, monkeypatch,
+) -> None:
+    import shlex
+
+    folder = tmp_path / "acquisition"
+    folder.mkdir()
+    monkeypatch.setattr("finance_cli.ingest_manifest.detect_sections", lambda path, *, conn=None: [])
+    statement = _pdf(folder, "harborlight_cu_none_stmt_2025_01.pdf", "Harborlight")
+    _pdf(folder, "pelican_card_none_stmt_2025_01.pdf", "Pelican")
+    stray = _pdf(folder, "zephyr_bank_none_stmt_2025_01.pdf", "Zephyr")
+    for kind, institution in (("bank", "Harborlight Credit Union"), ("card", "Pelican Card")):
+        assert main(["tax", "sources", "add", "--year", str(YEAR), "--kind", kind, "--institution", institution]) == 0
+    assert main(["ingest", "manifest", "scan", "--dir", str(folder), "--year", str(YEAR)]) == 0
+    capsys.readouterr()
+
+    preview_args = ["ingest", "manifest", "sync-evidence", "--dir", str(folder), "--year", str(YEAR)]
+    assert main(preview_args) == 0
+    data = json.loads(capsys.readouterr().out)["data"]
+    # Any spelling of the source's institution matches, whatever its case.
+    assert [(row["file"], row["institution"]) for row in data["results"]] == [("pelican_card_none_stmt_2025_01.pdf", "Pelican Card")]
+    unmatched = {finding["file"]: finding for finding in data["unmatched"]}
+    assert set(unmatched) == {statement.name, stray.name}
+    register = unmatched[statement.name]["next"]
+    assert register == ["finance_cli ingest normalizer register --name 'Harborlight Credit Union' --alias 'harborlight cu' --commit"]
+    assert "no TY2025 tax source is for institution 'zephyr bank'" in unmatched[stray.name]["reason"]
+    assert not any("no matching tax source" in warning for warning in data["warnings"])
+
+    assert main([*preview_args, "--format", "cli"]) == 0
+    out = capsys.readouterr().out
+    assert "NOT MATCHED: 2 manifest entries have no tax source/account" in out
+    assert f"- {statement.name} (harborlight cu none, 2025-01): " in out
+    assert f"  Run: {register[0]}" in out
+    assert f"- {stray.name} (zephyr bank none, 2025-01): " in out
+
+    # The printed step registers the file's name as the source institution's alias; the next preview matches it.
+    assert main(shlex.split(register[0])[1:]) == 0
+    capsys.readouterr()
+    assert main(preview_args) == 0
+    data = json.loads(capsys.readouterr().out)["data"]
+    assert {row["file"]: row["institution"] for row in data["results"]} == {
+        statement.name: "Harborlight Credit Union", "pelican_card_none_stmt_2025_01.pdf": "Pelican Card",
+    }
+    assert [finding["file"] for finding in data["unmatched"]] == [stray.name]
+
+
 @pytest.mark.parametrize("reconciled_account", [None, "acct-citi", "acct-other"])
 def test_sync_activity_preserves_reconciled_month_across_evidence_kinds(
     tmp_path: Path, db_path: Path, reconciled_account: str | None,
@@ -822,7 +895,7 @@ def test_sync_activity_preserves_reconciled_month_across_evidence_kinds(
             period="2025-03",
             state="reconciled",
             reconcile_method="balance_roll",
-            detail={"opening_cents": 1000, "net_cents": -500 if reconciled_account is not None else 500, "closing_cents": 1500},
+            detail={"opening_cents": 1000, "net_cents": -500, "closing_cents": 1500},
             commit=True,
             reason="Statement month already reconciled",
         )
@@ -896,7 +969,7 @@ def test_source_level_reconciled_evidence_is_not_shadowed(
             period="2025-01",
             state="reconciled",
             reconcile_method="balance_roll",
-            detail={"opening_cents": 1000, "net_cents": 500, "closing_cents": 1500},
+            detail={"opening_cents": 1000, "net_cents": -500, "closing_cents": 1500},
             commit=True,
             reason="Source-level statement already reconciled",
         )
@@ -972,10 +1045,12 @@ def test_repeated_manifest_sync_commit_is_a_noop(tmp_path: Path, db_path: Path) 
         assert list(conn.iterdump()) == before
 
 
-def test_unlinked_single_source_receives_source_level_evidence(tmp_path: Path, db_path: Path) -> None:
+def test_unlinked_single_source_receives_source_level_evidence(tmp_path: Path, db_path: Path, monkeypatch, capsys) -> None:
     folder = tmp_path / "acquisition"
     folder.mkdir()
+    monkeypatch.setattr("finance_cli.ingest_manifest.detect_sections", lambda path, *, conn=None: [])
     _pdf(folder, "citi_1234_stmt_2025_01.pdf")
+    _pdf(folder, "citi_1234_stmt_2026_01.pdf", "Next year January")
     scan_manifest(folder, year=YEAR)
     with connect(db_path) as conn:
         source = _add_linked_source(conn)
@@ -991,6 +1066,21 @@ def test_unlinked_single_source_receives_source_level_evidence(tmp_path: Path, d
         assert row["period"] == "2025-01"
         assert row["state"] == "acquired"
         assert conn.execute("SELECT COUNT(*) FROM tax_source_accounts").fetchone()[0] == 0
+        # Every manifest entry is accounted for: the next year's file is listed, not silently dropped.
+        assert result["outside_year"] == [
+            {"file": "citi_1234_stmt_2026_01.pdf", "institution_key": "Citi", "period": "2026-01", "verdict": "acquired"}
+        ]
+
+        # Linking the account later does not turn the recorded file into new account-scoped evidence.
+        tax_sources.handle_sources_link(Namespace(source=source, account="acct-citi", dry_run=False), conn)
+    assert main(["ingest", "manifest", "sync-evidence", "--dir", str(folder), "--year", str(YEAR), "--format", "cli"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    start = lines.index("- citi_1234_stmt_2025_01.pdf -> Citi 2025-01: acquired (already recorded)")
+    assert lines[start - 1].endswith(": 0 new, 1 already recorded")
+    assert lines[start + 1:start + 3] == [
+        f"OUTSIDE TY{YEAR}: 1 manifest entry is for another tax year; nothing is recorded for it in TY{YEAR}",
+        "- citi_1234_stmt_2026_01.pdf (Citi, 2026-01)",
+    ]
 
 
 def test_multi_year_manifest_validates_all_files_and_scopes_only_coverage(tmp_path: Path, monkeypatch) -> None:
@@ -1008,14 +1098,18 @@ def test_multi_year_manifest_validates_all_files_and_scopes_only_coverage(tmp_pa
     assert previous["ok"] is True
     assert previous["missing_periods"] == {"Citi:1234": [f"2024-{month:02d}" for month in range(2, 13)]}
 
-    older_html = folder / "citi_1234_stmt_2024_02.pdf"
-    older_html.write_bytes(b"<!doctype html><html>Sign in</html>" + b" " * 6000)
-    rescanned = scan_manifest(folder, year=YEAR)
-    assert len(rescanned["entries"]) == 3
+    # A listed file of another year that turns into a sign-in page still fails the selected year's verify.
+    older = folder / "citi_1234_stmt_2024_01.pdf"
+    older.write_bytes(b"<!doctype html><html>Sign in</html>" + b" " * 6000)
     invalid_previous_year = verify_manifest(folder, year=YEAR)
     assert invalid_previous_year["ok"] is False
-    assert older_html.name in invalid_previous_year["magic_errors"]
+    assert older.name in invalid_previous_year["magic_errors"]
+    assert any(error.startswith(f"{older.name}: not a PDF") for error in invalid_previous_year["errors"])
     assert invalid_previous_year["missing_periods"] == {"Citi:1234": MONTHS[1:]}
+    rescanned = scan_manifest(folder, year=YEAR)
+    assert [entry["period"] for entry in rescanned["entries"]] == ["2025-01"]
+    assert [finding["file"] for finding in rescanned["not_included"]] == [older.name]
+    assert verify_manifest(folder, year=YEAR)["ok"] is True
 
 
 def test_zero_density_section_heuristic_falls_back_to_whole_statement(
@@ -1084,3 +1178,46 @@ def test_zero_density_section_heuristic_falls_back_to_whole_statement(
         assert "inserted" not in report["data"]
         assert conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM import_batches").fetchone()[0] == 0
+
+
+def test_unmatched_tax_form_names_the_issuer_source_that_sends_it(tmp_path: Path, db_path: Path, capsys, monkeypatch) -> None:
+    import shlex
+
+    folder = tmp_path / "acquisition"
+    folder.mkdir()
+    monkeypatch.setattr("finance_cli.ingest_manifest.detect_sections", lambda path, *, conn=None: [])
+    form = _pdf(folder, "brightwater_events_llc_none_tax_2025.pdf", "Brightwater")
+    assert main(["ingest", "manifest", "scan", "--dir", str(folder), "--year", str(YEAR)]) == 0
+    preview_args = ["ingest", "manifest", "sync-evidence", "--dir", str(folder), "--year", str(YEAR)]
+    capsys.readouterr()
+
+    assert main([*preview_args, "--format", "cli"]) == 0
+    out = capsys.readouterr().out
+    placeholder = (f"finance_cli tax sources add --year {YEAR} --kind '<kind>' --institution 'brightwater events llc' "
+                   """--expect '{"statements": "none", "forms": ["<FORM_TYPE>"]}' --role '<business|personal|mixed>' """
+                   "--reason '<why>'")
+    assert f"  Run: {placeholder}" in out
+    assert "<FORM_TYPE> is the form printed on the document (1099-NEC, 1099-K, 1099-INT, ...)" in out
+
+    # Once the file is imported as a tax form, its type fills the source's expected form.
+    with connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO tax_documents (id, tax_year, doc_type, issuer_key, status, file_sha256) "
+            "VALUES ('doc-nec', ?, '1099-NEC', 'brightwater-events-llc', 'verified', ?)",
+            (YEAR, hashlib.sha256(form.read_bytes()).hexdigest()),
+        )
+        conn.commit()
+    assert main(preview_args) == 0
+    finding = json.loads(capsys.readouterr().out)["data"]["unmatched"][0]
+    add = finding["next"][1]
+    # A client that issues a 1099-NEC is a business source.
+    assert add.endswith("""--expect '{"statements": "none", "forms": ["1099-NEC"]}' --role business --reason '<why>'""")
+    assert "<FORM_TYPE>" not in finding["reason"] and "sends 1099-NEC and no statements" in finding["reason"]
+
+    # The printed command runs as printed (with the kind chosen) and the next preview records the form.
+    assert main(shlex.split(add.replace("'<kind>'", "other").replace("'<why>'", "client"))[1:]) == 0
+    capsys.readouterr()
+    assert main(preview_args) == 0
+    data = json.loads(capsys.readouterr().out)["data"]
+    assert data["unmatched"] == []
+    assert [(row["file"], row["state"]) for row in data["results"]] == [(form.name, "acquired")]

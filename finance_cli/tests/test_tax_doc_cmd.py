@@ -828,3 +828,48 @@ def test_corrected_rejects_other_values(db_path: Path, tmp_path: Path, corrected
         assert exc.value.error_code == "invalid_corrected"
         assert _rows(conn) == before_rows
         assert _files(tmp_path) == before_files
+
+
+def test_extraction_method_values_are_named_in_the_refusal_and_in_help(db_path: Path, tmp_path: Path, capsys) -> None:
+    payload = {**_payload(), "extraction_method": "manual_transcription"}
+    payload_file = tmp_path / "payload.json"
+    payload_file.write_text(json.dumps(payload))
+    named = "extraction_method is one of agent (the default), manual or recipe"
+    with connect(db_path) as conn:
+        with pytest.raises(ValidationError) as exc:
+            _run_command(conn, ["import", "--file", str(_write_pdf(tmp_path / "form.pdf")), "--year", str(YEAR),
+                                "--issuer-key", ISSUER, "--payload", str(payload_file)])
+    assert exc.value.error_code == "invalid_extraction_method"
+    assert str(exc.value).endswith(f"Unsupported extraction_method: 'manual_transcription'; {named}; attestation is the "
+                                   "value tax doc attest-none records for a form that was never issued")
+    with pytest.raises(SystemExit):
+        _parser().parse_args(["doc", "import", "--help"])
+    assert named in " ".join(capsys.readouterr().out.split())
+
+
+def test_a_box_cited_with_extra_words_states_how_to_fix_or_accept_it(db_path: Path, tmp_path: Path) -> None:
+    pdf = _write_pdf(tmp_path / "form.pdf")
+    payload = _payload()
+    payload["boxes"][1]["text"] = QUALIFIED + " (box 2a: none)"
+    payload_file = tmp_path / "payload.json"
+    payload_file.write_text(json.dumps(payload), encoding="utf-8")
+    command = ["import", "--file", str(pdf), "--year", str(YEAR), "--issuer-key", ISSUER, "--payload", str(payload_file)]
+    with connect(db_path) as conn:
+        preview = _run_command(conn, command)["cli_report"].splitlines()
+        assert (f"Box 1b (page 1): this text is not on the page word for word, so the form is needs_review: "
+                f"'{QUALIFIED} (box 2a: none)'; the page prints '{QUALIFIED}'") in preview
+        assert any(line.startswith("Next: set the payload text of box 1b to the words exactly as the page prints them, "
+                                   f"then preview again: finance_cli tax doc import --file {pdf} ")
+                   and line.endswith(f"--payload {payload_file}") for line in preview)
+        assert not any(line.startswith("Next: finance_cli") for line in preview)
+
+        document_id = _run_command(conn, [*command, "--commit", "--reason", "import"])["data"]["document"]["id"]
+        shown = _run_command(conn, ["show", "--id", document_id])["cli_report"]
+        verify = (f"finance_cli tax doc verify --id {document_id} --visual-ok-hash '<sha256 of your image of the box>' "
+                  "--commit --reason '<reason>'")
+        assert f"Next, after reading box 1b on the form yourself: {verify}" in shown
+
+        accepted = _run_command(conn, ["verify", "--id", document_id, "--visual-ok-hash", VISUAL_HASH,
+                                       "--commit", "--reason", "read box 1b on the form"])
+        assert accepted["data"]["document"]["status"] == "verified"
+        assert "Next" not in _run_command(conn, ["show", "--id", document_id])["cli_report"]

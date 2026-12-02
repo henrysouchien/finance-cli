@@ -96,6 +96,12 @@ def _identity(sid: str = SID, risk_user_id: int | None = None) -> UserRuntimeIde
 
 
 def _pg_alive(pgid: int) -> bool:
+    # Reap an exited leader that is this process's child first: macOS answers EPERM, not ESRCH,
+    # for a group left holding only its zombie leader.
+    try:
+        os.waitpid(pgid, os.WNOHANG)
+    except ChildProcessError:
+        pass
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:

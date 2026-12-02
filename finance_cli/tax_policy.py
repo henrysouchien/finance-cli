@@ -1475,7 +1475,7 @@ def build_connect_board(
     registry: Any = None,
 ) -> dict[str, Any]:
     """Read-only pre-flight board: sources ordered by access mode, login state, and awaiting-human jobs."""
-    from .advisory.tax_tables import default_prep_year
+    from .commands.common import default_prep_year
 
     tax_year = int(default_prep_year() if year is None else year)
     recipes = load_fetch_recipes()["recipes"]

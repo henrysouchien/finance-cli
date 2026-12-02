@@ -8,7 +8,7 @@ import shutil
 from pathlib import Path
 
 from finance_cli import crypto_envelope, db_keys
-from finance_cli.category_seed import seed_canonical_categories
+from finance_cli.category_seed import seed_standard_ledger
 from finance_cli.db import connect, db_encryption_mode, initialize_database
 from finance_cli.db_keys import provision_user_db_key
 from finance_cli.exceptions import TenantMismatchError
@@ -121,9 +121,9 @@ def stamp_tenant_marker(conn, user_id: str | int, *, db_path: Path | str | None 
         )
 
 
-def _seed_user_categories(db_path: Path, user_id: str | int) -> None:
+def _seed_user_ledger(db_path: Path, user_id: str | int) -> None:
     with connect(db_path=db_path, expected_user_id=str(user_id)) as conn:
-        seed_canonical_categories(conn, dry_run=False)
+        seed_standard_ledger(conn, dry_run=False)
 
 
 def ensure_tenant_marker(
@@ -189,7 +189,7 @@ def provision_user(
     initialize_database(db_path=db_path)
     _stamp_tenant_marker(db_path, user_id)
     if ensure_canonical_categories:
-        _seed_user_categories(db_path, user_id)
+        _seed_user_ledger(db_path, user_id)
     if encryption_enabled:
         _provision_db_dek_envelope(data_root=data_root, db_path=db_path, user_id=user_id)
 

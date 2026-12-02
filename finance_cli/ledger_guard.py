@@ -17,16 +17,46 @@ from . import db as _db
 from .exceptions import ValidationError
 
 
+# An unfilled placeholder copied from a printed command: "..." or any <...> token such as <why> or <reason>.
+_PLACEHOLDER_REASON_RE = re.compile(r"<[^<>]*>")
+
+
+def reject_placeholder(value: Any, *, flag: str = "--reason") -> None:
+    """The one rule for every free-text flag recorded as someone's words (a reason, the user's acknowledgement, a
+    rationale, a quote): a printed command's placeholder is never recorded as them. ``None`` (not given) passes; an
+    empty or missing value is the caller's question."""
+    text = str(value or "").strip().strip("\"'").strip()
+    if not text or (text.strip(".") and not _PLACEHOLDER_REASON_RE.search(text)):
+        return
+    shown = f"{flag} {str(value).strip()!r} is the placeholder from a printed command"
+    if flag == "--reason":
+        raise ValidationError(
+            f"{shown}, not a reason; replace it with your own words saying why this change is made.",
+            error_code="placeholder_reason",
+        )
+    raise ValidationError(f"{shown}; replace it with the user's own words.", error_code="placeholder_text",
+                          context={"flag": flag})
+
+
+def require_reason(reason: Any, *, message: str = "--reason is required with --commit", **error: Any) -> str:
+    """The owner of reason validation: a committed change needs a reason in words, never a placeholder."""
+    text = str(reason or "").strip()
+    if not text.strip("\"'").strip():
+        raise ValidationError(message, **error)
+    reject_placeholder(text)
+    return text
+
+
 def _require_reason(plan: "LedgerPlan") -> None:
     """Every ledger batch records why it was made; the reason is what ``ledger batches`` shows."""
-    if not plan.reason or not str(plan.reason).strip():
-        raise ValidationError(
-            "reason is required for ledger commit",
-            next_steps=[
-                'Re-run the same command with --reason "<why this change>" next to --commit '
-                "(MCP tools: pass the reason argument).",
-            ],
-        )
+    require_reason(
+        plan.reason,
+        message="reason is required for ledger commit",
+        next_steps=[
+            'Re-run the same command with --reason "<why this change>" next to --commit '
+            "(MCP tools: pass the reason argument).",
+        ],
+    )
 
 
 MAX_BATCH_ROWS = 5000
@@ -700,6 +730,27 @@ def _is_split_child(new_dict: dict[str, Any] | None) -> bool:
     return False
 
 
+def _later_batches_touching(
+    conn: sqlite3.Connection, batch_id: str, drifted: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Committed batches recorded after ``batch_id`` that wrote any drifted row, newest first."""
+    keys = {(d["table_name"], d["row_pk"]) for d in drifted}
+    rows = _fetchall_dict(
+        conn,
+        """SELECT b.id, b.op, b.reason, b.created_at, r.table_name, r.row_pk
+             FROM ledger_batches b JOIN ledger_batch_rows r ON r.batch_id = b.id
+            WHERE b.status = 'committed'
+              AND b.rowid > (SELECT rowid FROM ledger_batches WHERE id = ?)
+            ORDER BY b.rowid DESC""",
+        (batch_id,),
+    )
+    later: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if (row["table_name"], str(row["row_pk"])) in keys:
+            later.setdefault(row["id"], {k: row[k] for k in ("id", "op", "reason", "created_at")})
+    return list(later.values())
+
+
 def undo_batch(
     conn: sqlite3.Connection,
     batch_id: str,
@@ -782,8 +833,23 @@ def undo_batch(
 
     if drifted:
         pks = ", ".join(f"{d['table_name']}:{d['row_pk']}({','.join(d['fields'])})" for d in drifted)
+        later = _later_batches_touching(conn, batch_id, drifted)
+        if later:
+            named = "; ".join(
+                f"{b['id']} ({b['op']}, {b['created_at']}, reason: {b['reason']!r})" for b in later
+            )
+            undo_first = " then ".join(
+                f"finance_cli ledger undo {b['id']} --commit --reason 'undo {b['id']} so {batch_id} can be undone'"
+                for b in later
+            )
+            plain = (
+                f"ledger batch {batch_id} cannot be undone because later batch(es) changed its rows: {named}. "
+                f"Undo the later batch(es) first, newest first: {undo_first}."
+            )
+        else:
+            plain = f"ledger batch {batch_id} cannot be undone because its rows were changed outside any ledger batch."
         raise LedgerDriftError(
-            f"ledger batch {batch_id} cannot be undone; drifted rows: {pks}; drifted_rows={drifted!r}",
+            f"{plain} Drifted rows: {pks}; drifted_rows={drifted!r}",
             drifted_rows=drifted,
         )
 

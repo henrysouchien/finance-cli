@@ -24,6 +24,7 @@ from finance_cli import mcp_server
 from finance_cli.commands import agent_cmd
 from finance_cli.db import connect, initialize_database
 from finance_cli.gateway import server as gateway_server
+from finance_cli.gateway.operator_seat import OperatorSeatRefused
 
 
 def _sha256_file(path: Path) -> str:
@@ -632,7 +633,7 @@ def test_refused_continuation_leaves_the_job_parked_and_the_tenant_dir_clean(
         UserContext.from_paths(tmp_path / "finance.db", expected_user_id="2", role="invite")
     )
     try:
-        with pytest.raises(gateway_server.OperatorSeatRefused):
+        with pytest.raises(OperatorSeatRefused):
             agent_cmd.handle_job_continue(
                 SimpleNamespace(job_id="job-refused-1", commit=True, reason="r", message=None, user_id=None),
                 data_dir=tmp_path,

@@ -184,8 +184,8 @@ def test_intake_rulings_filing_adjustments_staleness_and_health_contract(
     initial = _cli(capsys, "ledger", "health", "--year", "2025")
     assert initial["ok"] is False
     assert initial["checks"]["null_use_type_active"]["count"] == 3
-    missing = next(row for row in initial["blockers"] if row["id"] == "transfer_unpaired")
-    assert missing["detail"]["counterpart_not_ingested"] == ["paypal"]
+    missing = next(row for row in initial["blockers"] if row["id"] == "revenue_platform_unaccounted")
+    assert missing["detail"]["platforms"] == [{"name": "PayPal", "key": "paypal", "deposit_ids": ["paypal-payout"]}]
 
     args = ("rulings", "propose", "--from-intake", "--year", "2025")
     preview = _cli(capsys, *args)
@@ -261,22 +261,20 @@ def test_intake_rulings_filing_adjustments_staleness_and_health_contract(
         assert _rows(conn, "transactions") == transactions_before
         assert _rows(conn, "tax_adjustments") == adjustments_before
 
+        # PayPal is a declared revenue platform whose own activity is not ingested: its deposit is a sale arriving,
+        # not one side of a transfer, so the detector asks nothing about it.
         detected = transfer_pairs.detect_transfers(
             conn, "2025-01-01", "2025-12-31", commit=True, reason="identify unpaired processor payout",
         )
-        assert detected["review_count"] == 1
-        review = detected["review"][0]
-        assert review["leg_a_txn_id"] == "paypal-payout"
-        assert review["kind"] == "processor_payout"
-        assert review["evidence"]["reason"] == "counterpart_not_ingested"
+        assert detected["review_count"] == 0
         assert conn.execute("SELECT COUNT(*) FROM tax_sources WHERE institution_name='PayPal'").fetchone()[0] == 0
 
     blocked = _cli(capsys, "ledger", "health", "--year", "2025")
     assert blocked["ok"] is False
-    assert {row["id"] for row in blocked["blockers"]} == {"transfer_unpaired"}
-    unpaired = blocked["blockers"][0]
-    assert unpaired["count"] == 2
-    assert set(unpaired["sample_ids"]) == {review["id"], "processor:paypal"}
+    assert {row["id"] for row in blocked["blockers"]} == {"revenue_platform_unaccounted"}
+    unaccounted = blocked["blockers"][0]
+    assert unaccounted["count"] == 1
+    assert unaccounted["sample_ids"] == ["platform:paypal"]
     with connect(db_path) as conn:
         conn.execute(
             """INSERT INTO tax_sources (id, tax_year, kind, institution_name)
@@ -285,7 +283,7 @@ def test_intake_rulings_filing_adjustments_staleness_and_health_contract(
         conn.commit()
     inventory_only = _cli(capsys, "ledger", "health", "--year", "2025")
     assert inventory_only["ok"] is False
-    assert inventory_only["checks"]["transfer_unpaired"]["count"] == 2
+    assert inventory_only["checks"]["revenue_platform_unaccounted"]["count"] == 1
 
     with connect(db_path) as conn:
         conn.execute(

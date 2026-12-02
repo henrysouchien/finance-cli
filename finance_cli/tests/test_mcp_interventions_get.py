@@ -77,10 +77,16 @@ def test_interventions_get_surface_override(db_path: Path) -> None:
     with _mcp_user_db(db_path) as mcp_server:
         dashboard = mcp_server.interventions_get(surface="dashboard")
         action_queue = mcp_server.interventions_get(surface="action_queue")
+        chat = mcp_server.interventions_get()
+
+    def ids(result: dict) -> list[str]:
+        return [item["pattern_id"] for item in result["data"]["interventions"]]
 
     assert dashboard["data"]["surface"] == "dashboard"
     assert action_queue["data"]["surface"] == "action_queue"
-    assert dashboard["summary"]["count"] <= action_queue["summary"]["count"]
+    # The queue is the cards under the hero; the default (chat) is the hero, then the queue.
+    assert not set(ids(dashboard)) & set(ids(action_queue))
+    assert ids(chat) == ids(dashboard) + ids(action_queue)
 
 
 def test_interventions_get_initializes_stale_mcp_connection_before_read_only(

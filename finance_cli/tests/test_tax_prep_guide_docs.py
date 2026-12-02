@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 from pathlib import Path
 
 import pytest
@@ -150,6 +151,54 @@ def test_guide_commands_use_module_entrypoint() -> None:
     text = _guide()
     assert "python3 -m finance_cli tax filing-export" in text
     assert "python3 -m finance_cli setup check --profile tax" in text
+
+
+_COMMAND_PREFIX = "python3 -m finance_cli "
+_PLACEHOLDER_VALUES = {
+    "<Y>": "2025",
+    "<YYYY-MM-DD>": "2025-03-01",
+    "<PLAN_HASH>": "sha256:" + "0" * 64,
+    "<PRIOR_Y>": "2024",
+    "<AMOUNT_CENTS>": "50000",
+    "<TAX_YEAR>": "2025",
+}
+
+
+def _guide_command_lines(text: str) -> list[str]:
+    """Every `python3 -m finance_cli ...` command in the guide: fenced lines and inline code spans."""
+    lines: list[str] = []
+    for block in re.findall(r"```[^\n]*\n(.*?)```", text, re.DOTALL):
+        lines.extend(line.strip() for line in block.splitlines() if line.strip().startswith(_COMMAND_PREFIX))
+    unfenced = re.sub(r"```[^\n]*\n.*?```", "", text, flags=re.DOTALL)
+    lines.extend(span.strip() for span in re.findall(r"`([^`\n]+)`", unfenced) if span.strip().startswith(_COMMAND_PREFIX))
+    return lines
+
+
+def _fill_placeholders(line: str) -> str:
+    for placeholder, value in _PLACEHOLDER_VALUES.items():
+        line = line.replace(placeholder, value)
+    return re.sub(r"<[^<>]+>", "x", line)
+
+
+def test_every_guide_command_parses_against_the_cli() -> None:
+    from finance_cli.__main__ import CLIParseError, build_parser
+
+    parser = build_parser()
+    lines = _guide_command_lines(_guide())
+    assert len(lines) > 50, "guide commands not found"
+    failures: list[str] = []
+    for line in lines:
+        argv = shlex.split(_fill_placeholders(line))[len(shlex.split(_COMMAND_PREFIX)):]
+        if argv == ["..."]:
+            continue  # the intro's "run every command as python3 -m finance_cli ..."
+        try:
+            parser.parse_args(argv)
+        except CLIParseError as exc:
+            failures.append(f"{line}\n    {exc}")
+        except SystemExit as exc:
+            if exc.code not in (0, None):
+                failures.append(line)
+    assert not failures, "guide commands that do not parse:\n" + "\n".join(failures)
 
 
 def test_human_gates_table_lists_canonical_gates() -> None:

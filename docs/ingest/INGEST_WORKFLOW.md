@@ -147,11 +147,14 @@ Kinds are `stmt`, `activity`, `tax`, or `annual`; months are two digits `01`–`
 not `jan` or `january`. For example, `chase_1234_stmt_2025_01.pdf`.
 `none` means an unknown account ending, **not** proof that no document exists.
 The filename is the only source of an entry's institution, account, kind and
-period, so `manifest scan` records only canonically named files. Every other
-PDF/CSV in the folder is listed under `not_included` (with the rename to make)
-and counted in the summary; `--format cli` prints `NOT INCLUDED: N file(s)` and
-one line per file. Scan still succeeds, with an empty manifest when no name is
-canonical. Rename the listed files and scan again to include them.
+period, and the bytes must be a receipt (PDF `%PDF-` magic and at least 5120
+bytes; CSV nonempty UTF-8). `manifest scan` and `manifest verify` apply this one
+rule: scan records only files that pass it, and every other PDF/CSV in the folder
+is listed under `not_included` (with the rule it breaks and the fix: rename, or
+download/export again) and counted in the summary; `--format cli` prints
+`NOT INCLUDED: N file(s)`, one line per file and the scan command to rerun. Scan
+still succeeds, with an empty manifest when no file passes. Fix the listed files
+and scan again to include them.
 
 ```bash
 # Scan writes/updates manifest.json; it is not a transaction-import preview
@@ -179,7 +182,8 @@ The access-mode `method` is one of `managed`, `relay`, `phone_mirror`, `api`,
 `click_download`, `inpage_fetch`, `url_replay`, or `dom_scrape`.
 
 Verification rechecks the manifest's names, file/manifest metadata, hashes, duplicate bytes,
-and format checks (PDF `%PDF-` magic and at least 5 KiB; CSV nonempty UTF-8).
+and the same byte rule scan applies. A refusal lists each failing file with the
+rule it breaks and its fix, then `Next:` the scan command that rebuilds the manifest.
 It reports missing statement months per institution/account; missing periods
 are warnings, so `ok: true` alone does not establish complete yearly coverage.
 Matching source opened/closed dates bound expected statement months.
@@ -194,8 +198,13 @@ Record unsuccessful acquisition verdicts explicitly, with a note:
 only issuer-confirmed `none_issued` attests that nothing was issued.
 `unavailable` and `auth_blocked` remain blocked work, not completed evidence.
 `sync-evidence` skips `portal_none`, maps `none_issued` to `attested`, and maps
-blocked verdicts to `blocked`; it warns when no matching tax source/account
-exists. Acquired bytes are registered in `agent_artifacts` on commit and
+blocked verdicts to `blocked`. A file reaches the tax source whose institution is
+the same one through the institution-name registry, so any registered spelling
+matches (`finance_cli ingest normalizer register --name "<institution>" --alias
+"<file name's institution>" --commit` adds one). Every entry no tax source/account
+takes is listed under `unmatched` (and `NOT MATCHED` under `--format cli`) with
+why and the commands that fix it; nothing is recorded for it. Acquired bytes are
+registered in `agent_artifacts` on commit and
 recorded as `acquired`, preserving evidence already `reconciled`.
 Preview is the default; `--commit --reason` records changes, and
 `--expect-plan <hash>` can pin the reviewed preview.

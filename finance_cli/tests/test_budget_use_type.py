@@ -366,9 +366,15 @@ def test_migration_027_applies_and_backfills_existing_rows(tmp_path: Path) -> No
             description TEXT
         );
 
+        -- A ledger at schema 26 has the categories table of migration 001 plus the level column of migration 015.
         CREATE TABLE categories (
             id          TEXT PRIMARY KEY,
-            name        TEXT UNIQUE NOT NULL
+            name        TEXT UNIQUE NOT NULL,
+            parent_id   TEXT REFERENCES categories(id) ON DELETE SET NULL,
+            is_income   INTEGER NOT NULL DEFAULT 0 CHECK (is_income IN (0, 1)),
+            is_system   INTEGER NOT NULL DEFAULT 0 CHECK (is_system IN (0, 1)),
+            sort_order  INTEGER NOT NULL DEFAULT 0,
+            level       INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE plaid_items (
@@ -399,6 +405,18 @@ def test_migration_027_applies_and_backfills_existing_rows(tmp_path: Path) -> No
 
         CREATE TABLE subscriptions (
             id TEXT PRIMARY KEY
+        );
+
+        -- A ledger at schema 26 has the Schedule C map that migration 020 creates.
+        CREATE TABLE schedule_c_map (
+            id              TEXT PRIMARY KEY,
+            category_id     TEXT NOT NULL REFERENCES categories(id),
+            schedule_c_line TEXT NOT NULL,
+            line_number     TEXT NOT NULL,
+            deduction_pct   REAL NOT NULL DEFAULT 1.0,
+            tax_year        INTEGER NOT NULL DEFAULT 2025,
+            notes           TEXT,
+            UNIQUE(category_id, tax_year)
         );
 
         CREATE TRIGGER budgets_no_overlap_insert

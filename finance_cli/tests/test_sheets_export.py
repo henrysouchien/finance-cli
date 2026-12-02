@@ -2358,10 +2358,11 @@ def test_skipped_marker_tabs_count_as_success(fake_home, monkeypatch, conn):
 def test_success_envelope_status_validation():
     from finance_cli.commands.common import HANDLER_STATUSES, success_envelope
 
-    assert HANDLER_STATUSES == {"success", "partial_error", "not_saved"}
+    assert HANDLER_STATUSES == {"success", "partial_error", "not_saved", "not_ready"}
     assert success_envelope("cmd", {})["status"] == "success"
     assert success_envelope("cmd", {}, status="partial_error")["status"] == "partial_error"
     assert success_envelope("cmd", {}, status="not_saved")["status"] == "not_saved"
+    assert success_envelope("cmd", {}, status="not_ready")["status"] == "not_ready"
     with pytest.raises(ValueError):
         success_envelope("cmd", {}, status="error")
     with pytest.raises(ValueError):

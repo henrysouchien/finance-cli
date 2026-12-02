@@ -397,7 +397,7 @@ def test_t1_runs_through_engine_and_action_queue(db_path: Path) -> None:
         result = run_engine(conn, now=T1_NOW)
 
     assert any(item.pattern_id == "T-1" for item in result.interventions)
-    assert any(item.pattern_id == "T-1" for item in result.get_for_surface("action_queue"))
+    assert any(item.pattern_id == "T-1" for item in result.get_for_surface("agent_prompt"))
 
 
 def test_t1_suppresses_when_due_date_is_not_within_30_days(db_path: Path) -> None:
@@ -747,7 +747,7 @@ def test_t3_runs_through_engine_and_action_queue(db_path: Path) -> None:
         result = run_engine(conn, now=T3_NOW)
 
     assert any(item.pattern_id == "T-3" for item in result.interventions)
-    assert any(item.pattern_id == "T-3" for item in result.get_for_surface("action_queue"))
+    assert any(item.pattern_id == "T-3" for item in result.get_for_surface("agent_prompt"))
 
 
 def test_t3_suppresses_when_current_quarter_has_mileage(db_path: Path) -> None:
@@ -879,7 +879,7 @@ def test_t4_runs_through_engine_and_action_queue(db_path: Path) -> None:
         result = run_engine(conn, now=NOW)
 
     assert any(item.pattern_id == "T-4" for item in result.interventions)
-    assert any(item.pattern_id == "T-4" for item in result.get_for_surface("action_queue"))
+    assert any(item.pattern_id == "T-4" for item in result.get_for_surface("agent_prompt"))
 
 
 def test_t4_suppresses_without_business_income(db_path: Path) -> None:
@@ -1092,7 +1092,7 @@ def test_t5_runs_through_engine_and_action_queue(db_path: Path) -> None:
         result = run_engine(conn, now=NOW)
 
     assert any(item.pattern_id == "T-5" for item in result.interventions)
-    assert any(item.pattern_id == "T-5" for item in result.get_for_surface("action_queue"))
+    assert any(item.pattern_id == "T-5" for item in result.get_for_surface("agent_prompt"))
 
 
 def test_t5_uses_crossed_threshold_copy_and_tin_on_file_copy(db_path: Path) -> None:
@@ -1303,7 +1303,7 @@ def test_t6_runs_through_engine_and_action_queue(db_path: Path) -> None:
         result = run_engine(conn, now=T6_NOW)
 
     assert any(item.pattern_id == "T-6" for item in result.interventions)
-    assert any(item.pattern_id == "T-6" for item in result.get_for_surface("action_queue"))
+    assert any(item.pattern_id == "T-6" for item in result.get_for_surface("agent_prompt"))
 
 
 def test_t6_suppresses_outside_q4(db_path: Path) -> None:

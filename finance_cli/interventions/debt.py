@@ -16,7 +16,7 @@ from ..debt_calculator import (
 )
 from ..models import cents_to_dollars
 from .context import InterventionContext
-from .helpers import complete_month_keys
+from .helpers import card_paydown_advice_open, complete_month_keys
 from .registry import (
     CFPDomain,
     CFPProcessStep,
@@ -723,24 +723,6 @@ def _best_d4_candidate(conn: sqlite3.Connection, ctx: InterventionContext) -> _D
     )
 
 
-def _has_existing_d5_paydown_flag(
-    conn: sqlite3.Connection,
-    *,
-    account_id: str,
-) -> bool:
-    row = conn.execute(
-        """
-        SELECT 1
-          FROM card_paydown_flags
-         WHERE account_id = ?
-           AND status = 'active'
-         LIMIT 1
-        """,
-        (account_id,),
-    ).fetchone()
-    return row is not None
-
-
 def _checking_cash_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     return conn.execute(
         """
@@ -816,7 +798,7 @@ def _best_d5_candidate(conn: sqlite3.Connection, ctx: InterventionContext) -> _D
         and card.balance_cents > 0
         and card.apr is not None
         and float(card.apr) >= _D5_HIGH_APR_MIN
-        and not _has_existing_d5_paydown_flag(conn, account_id=card.card_id)
+        and card_paydown_advice_open(conn, account_id=card.card_id, now=ctx.now)
     ]
     if not cards:
         return None

@@ -167,7 +167,8 @@ def test_same_boot_claim_wins_over_stale_claim(conn, current_first) -> None:
     assert key_applied(conn, "current") is False
 
 
-@pytest.mark.parametrize("boot_id", [None, f"previous-{PROCESS_BOOT_ID}"])
+# The value is this process's boot id, so its test id is fixed: workers collecting in parallel must agree on names.
+@pytest.mark.parametrize("boot_id", [None, f"previous-{PROCESS_BOOT_ID}"], ids=["no_boot_id", "previous_boot"])
 def test_stale_started_claim_is_reapplied(conn, boot_id) -> None:
     previous = {"status": "started"}
     if boot_id is not None:

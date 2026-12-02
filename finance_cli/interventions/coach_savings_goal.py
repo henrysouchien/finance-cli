@@ -23,9 +23,9 @@ from typing import Any
 
 from ..commands.common import fmt_dollars
 from ..models import cents_to_dollars
+from ..spending_analysis import essential_monthly_cents
 from .coach_emergency_fund import (
     _account_sum_as_of_cents,
-    _essential_monthly_cents,
     _liquid_balance_as_of_cents,
     _net_flow_cents,
     _parse_iso_date,
@@ -133,7 +133,7 @@ def _surplus_entry_check(
     # honored — this matches `liquidity_below_3_months` and keeps the
     # denominator consistent across the two reciprocal surplus gates so
     # disjointness with e-fund's pattern holds even under custom rules.
-    essential = _essential_monthly_cents(
+    essential = essential_monthly_cents(
         conn,
         as_of=end_date,
         rules_path=ctx.rules_path,

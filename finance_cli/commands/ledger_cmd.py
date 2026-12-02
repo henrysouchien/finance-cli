@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import Any
 
 from ..ledger_guard import LedgerPlan, LedgerRowChange, commit_plan, preview_plan, undo_batch
-from .. import dedup, rulings, tax_bridge
+from .. import dedup, rulings, tax_bridge, tax_sources
+from ..transfer_pairs import unaccounted_revenue_platforms
+from ..use_type_plan import use_type_applies_sql
 from ..user_rules import load_rules
 
 
@@ -287,6 +289,19 @@ def handle_replay_delta(args, conn, rules_path: Path | None = None) -> dict[str,
     }
 
 
+def _transfer_candidates_among(conn, bounds: tuple[str, str], txn_ids: set[str]) -> list[dict[str, Any]]:
+    """Pairs a read-only transfer-detector preview would propose that touch any of ``txn_ids``."""
+    from ..transfer_pairs import detect_transfers
+
+    preview = detect_transfers(conn, bounds[0], bounds[1])
+    return [
+        {"link_id": link["link_id"], "status": link["status"],
+         "leg_a_txn_id": link["leg_a_txn_id"], "leg_b_txn_id": link["leg_b_txn_id"]}
+        for link in [*preview["matched"], *preview["review"]]
+        if link["leg_a_txn_id"] in txn_ids or link["leg_b_txn_id"] in txn_ids
+    ]
+
+
 def compute_ledger_health(conn, year: int, rules_path: Path | None = None) -> dict[str, Any]:
     """Evaluate the deterministic, read-only books-clean gate for a tax year."""
     from .db_cmd import scan_seed_data
@@ -312,24 +327,33 @@ def compute_ledger_health(conn, year: int, rules_path: Path | None = None) -> di
             blockers.append(blocker)
 
     active = [dict(row) for row in conn.execute(
-        """SELECT t.id, t.use_type, t.is_payment, t.category_id,
+        f"""SELECT t.id, t.account_id, t.use_type, t.is_payment, t.category_id,
                   COALESCE(a.account_type_override, a.account_type, 'unknown') AS account_type,
                   EXISTS (SELECT 1 FROM transfer_links tl WHERE tl.status = 'matched'
-                          AND (tl.leg_a_txn_id = t.id OR tl.leg_b_txn_id = t.id)) AS matched
+                          AND (tl.leg_a_txn_id = t.id OR tl.leg_b_txn_id = t.id)) AS matched,
+                  {use_type_applies_sql(conn)} AS use_type_applies
              FROM transactions t LEFT JOIN accounts a ON a.id = t.account_id
             WHERE t.is_active = 1 AND t.date >= ? AND t.date <= ?
             ORDER BY t.id""", bounds,
     ).fetchall()]
-    null_use = [row for row in active if row["is_payment"] == 0 and not row["matched"] and row["use_type"] is None]
+    null_use = [row for row in active if row["use_type_applies"] and row["use_type"] is None]
     account_types: dict[str, int] = {}
     for row in null_use:
         key = row["account_type"]
         account_types[key] = account_types.get(key, 0) + 1
+    by_account = _null_use_by_account(conn, year, null_use)
+    null_detail: dict[str, Any] = {"by_account_type": dict(sorted(account_types.items())), "by_account": by_account}
+    pairs = _transfer_candidates_among(conn, bounds, {row["id"] for row in null_use}) if null_use else []
+    if pairs:
+        null_detail["transfer_candidates"] = pairs
+        null_detail["transfers_first"] = (
+            f"The transfer detector would pair {len(pairs)} of these row pair(s) as transfers; run "
+            f"`finance_cli txn transfers detect --year {year}` (preview, then commit as it prints) "
+            "before setting use types on these rows."
+        )
     record(
         "null_use_type_active", len(null_use), [row["id"] for row in null_use],
-        f'finance_cli txn set-use-type --from {bounds[0]} --to {bounds[1]} --current NULL '
-        '--use-type Personal --reason "classify missing use type"',
-        {"by_account_type": dict(sorted(account_types.items()))},
+        _null_use_next(by_account, bounds), null_detail,
     )
 
     review = [dict(row) for row in conn.execute(
@@ -340,12 +364,16 @@ def compute_ledger_health(conn, year: int, rules_path: Path | None = None) -> di
                    AND t.date >= ? AND t.date <= ?)
             ORDER BY tl.id""", bounds,
     ).fetchall()]
-    missing_processors = _missing_processor_sources(conn, year, bounds)
     record(
-        "transfer_unpaired", len(review) + len(missing_processors),
-        [row["id"] for row in review] + [f"processor:{name}" for name in missing_processors],
+        "transfer_unpaired", len(review), [row["id"] for row in review],
         f"finance_cli txn transfers review --year {year}",
-        {"review_links": review, "counterpart_not_ingested": missing_processors},
+        {"review_links": review},
+    )
+    unaccounted = unaccounted_revenue_platforms(conn, year)
+    record(
+        "revenue_platform_unaccounted", len(unaccounted), [f"platform:{row['key']}" for row in unaccounted],
+        _revenue_platform_next(unaccounted[0], year) if unaccounted else f"finance_cli tax intake next --year {year}",
+        {"platforms": unaccounted},
     )
     counted = [row["id"] for row in active if row["matched"] and row["is_payment"] == 0]
     record("transfer_linked_counted", len(counted), counted, f"finance_cli txn transfers review --year {year}")
@@ -392,7 +420,7 @@ def compute_ledger_health(conn, year: int, rules_path: Path | None = None) -> di
     )]
     record(
         "rulings_proposed_pending", len(proposed), proposed,
-        'finance_cli rulings confirm --all-proposed --reason "confirm proposed rulings" --commit',
+        'finance_cli rulings confirm --all-proposed --commit --reason "user confirms these rulings"',
     )
     conflicts = rulings.match_rulings_for_year(conn, year)["conflicts"]
     record(
@@ -432,48 +460,142 @@ def compute_ledger_health(conn, year: int, rules_path: Path | None = None) -> di
         row["row_id"] for row in tax_bridge._business_rows(conn, start=start, end=end, tax_year=year)
         if row["category_name"] in unmapped_categories
     ] if unmapped else []
+    window = f"--from {bounds[0]} --to {bounds[1]}"
+    uncategorized_list = f"finance_cli txn list --use-type Business --uncategorized {window}"
+    rollable = unmapped_categories & {str(row[0]) for row in conn.execute(
+        "SELECT c.name FROM schedule_c_map m JOIN categories c ON c.id = m.category_id WHERE m.tax_year = ?",
+        (year - 1,),
+    )}
+    # A category last year's map covers rolls forward; any other row needs a category with a Schedule C line.
+    if rollable:
+        unmapped_next = f"finance_cli tax map rollover --to {year}"
+    elif "Uncategorized" in unmapped_categories:
+        unmapped_next = uncategorized_list
+    elif unmapped:
+        unmapped_next = f"finance_cli txn list --use-type Business --category {shlex.quote(unmapped[0]['category_name'])} {window}"
+    else:
+        unmapped_next = f"finance_cli tax map rollover --to {year}"
     record(
-        "schedule_c_unmapped", sum(row["txn_count"] for row in unmapped), unmapped_ids,
-        f"finance_cli tax map rollover --to {year}", unmapped,
+        "schedule_c_unmapped", sum(row["txn_count"] for row in unmapped), unmapped_ids, unmapped_next, unmapped,
+    )
+    disagreements = tax_bridge.schedule_c_map_disagreements(conn, tax_year=year)
+    record(
+        "schedule_c_map_disagrees", len(disagreements), [item["map_row_id"] for item in disagreements],
+        disagreements[0]["next"] if disagreements else f"finance_cli tax readiness --year {year}",
+        disagreements,
     )
     uncategorized = [row["id"] for row in active if row["use_type"] == "Business"
                      and row["is_payment"] == 0 and row["category_id"] is None]
-    record(
-        "uncategorized_business", len(uncategorized), uncategorized,
-        f"finance_cli txn list --use-type Business --from {bounds[0]} --to {bounds[1]}",
-    )
+    record("uncategorized_business", len(uncategorized), uncategorized, uncategorized_list)
     return {"ok": not blockers, "year": year, "blockers": blockers, "warnings": warnings, "checks": checks}
 
 
-def _missing_processor_sources(conn, year: int, bounds: tuple[str, str]) -> list[str]:
-    """An inventory row alone is not evidence that processor activity was ingested."""
-    platforms: set[str] = set()
+_ROLE_USE_TYPES = {"business": "Business", "personal": "Personal"}
 
-    def platform_key(value: Any) -> str:
-        if isinstance(value, dict):
-            value = value.get("name") or value.get("platform")
-        return "".join(char for char in str(value or "").casefold() if char.isalnum())
 
-    for row in conn.execute(
-        """SELECT value_json FROM tax_profile WHERE tax_year = ? AND fact_key = 'business.revenue_platforms'
-            AND supersedes_id IS NULL AND status NOT IN ('unknown', 'declined')""", (year,),
-    ):
-        platforms.update(key for value in (json.loads(row["value_json"]) or []) if (key := platform_key(value)))
-    covered: set[str] = set()
-    for row in conn.execute(
-        """SELECT s.institution_name FROM tax_sources s
-            WHERE s.tax_year = ? AND s.kind IN ('payment_processor', 'platform', 'wallet')
-              AND s.status IN ('active', 'closed') AND (
-                EXISTS (SELECT 1 FROM tax_source_evidence e WHERE e.source_id = s.id
-                         AND e.supersedes_id IS NULL AND (
-                            (e.evidence_kind = 'activity_export' AND e.state IN ('acquired', 'reconciled'))
-                            OR (e.evidence_kind = 'statement_month' AND e.state = 'reconciled')))
-                OR EXISTS (SELECT 1 FROM tax_source_accounts sa JOIN transactions t ON t.account_id = sa.account_id
-                            WHERE sa.source_id = s.id AND t.is_active = 1 AND t.date >= ? AND t.date <= ?))""",
-        (year, *bounds),
-    ):
-        covered.add(platform_key(row["institution_name"]))
-    return sorted(platforms - covered)
+def _null_use_by_account(conn, year: int, null_use: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Unclassified rows per account, with the use type the user declared for that account.
+
+    An account is declared by the role of the year's tax source covering it (``tax_sources.account_roles``) and
+    by its business flag (``account set-business``). ``use_type`` is ``None`` when neither declares it, when they
+    disagree, or when the source is mixed (each row needs its own decision).
+    """
+    roles = tax_sources.account_roles(conn, year)
+    business = {str(row[0]) for row in conn.execute("SELECT id FROM accounts WHERE is_business = 1")}
+    counts: dict[str | None, int] = {}
+    for row in null_use:
+        counts[row["account_id"]] = counts.get(row["account_id"], 0) + 1
+    result = []
+    for account_id, count in sorted(counts.items(), key=lambda item: item[0] or ""):
+        role = roles.get(account_id)
+        declared = {_ROLE_USE_TYPES.get(role, role)} if role else set()
+        if account_id in business:
+            declared.add("Business")
+        use_type = next(iter(declared)) if len(declared) == 1 and declared <= {"Business", "Personal"} else None
+        result.append({"account_id": account_id, "count": count, "role": role,
+                       "is_business": account_id in business, "use_type": use_type})
+    return result
+
+
+def _null_use_next(by_account: list[dict[str, Any]], bounds: tuple[str, str]) -> str:
+    """The step that classifies unclassified rows as the user declared their accounts, one account at a time.
+
+    Every account declared one way: one command for the year. Otherwise the first declared account; when no
+    account is declared, the rows to decide (there is no use type to assume).
+    """
+    window = f"--from {bounds[0]} --to {bounds[1]}"
+    declared = [row for row in by_account if row["use_type"]]
+    if not declared:
+        return f"finance_cli txn list --use-type NULL {window}"
+    use_types = {row["use_type"] for row in declared}
+    if len(declared) == len(by_account) and len(use_types) == 1:
+        scope = window
+    else:
+        scope = f"--account-id {shlex.quote(declared[0]['account_id'])} {window}"
+    return (
+        f"finance_cli txn set-use-type {scope} --current NULL --use-type {declared[0]['use_type']} "
+        '--reason "classify missing use type as the account is declared"'
+    )
+
+
+def _revenue_platform_next(platform: dict[str, Any], year: int) -> str:
+    """What accounts for a declared revenue platform the ledger shows nothing of (`unaccounted_revenue_platforms`):
+    its deposits counted as business income, or, with none in the ledger, the platform added as a source so its
+    activity is acquired."""
+    name = shlex.quote(str(platform["name"]))
+    if platform["deposit_ids"]:
+        return (
+            f"finance_cli txn categorize --bulk --ids {','.join(platform['deposit_ids'])} "
+            f"--category 'Income: Business' --use-type Business "
+            f'--reason "<why these {platform["name"]} deposits are business income>"'
+        )
+    return f"finance_cli tax sources add --year {year} --kind payment_processor --institution {name} --role business"
+
+
+CHECK_WORDS = {
+    "null_use_type_active": "transactions with no use type (business or personal)",
+    "transfer_unpaired": "transfers whose other side is missing or unreviewed",
+    "revenue_platform_unaccounted": "revenue platforms from intake with neither their own activity nor income deposits "
+                                    "in the ledger",
+    "transfer_linked_counted": "matched transfer legs still counted as income or spending",
+    "dedup_unresolved": "possible duplicate transactions not yet decided",
+    "rules_armed_unconfirmed": "categorization rules not yet confirmed",
+    "rulings_proposed_pending": "proposed rulings not yet confirmed",
+    "ruling_conflicts": "transactions matched by rulings that disagree",
+    "seed_rows": "sample/seed rows still in the ledger",
+    "schedule_c_unmapped": "business rows whose category has no Schedule C line (uncategorized or a personal category)",
+    "schedule_c_map_disagrees": "Schedule C map row(s) whose label and line disagree with the year's form",
+    "uncategorized_business": "business rows with no category",
+}
+
+
+def blocker_text(item: dict[str, Any], year: int) -> str:
+    """A finding in words: its count and kind, and each disagreeing Schedule C map row by name."""
+    text = f"{item['count']} {CHECK_WORDS.get(item['id'], 'row(s)')}"
+    if item["id"] == "schedule_c_map_disagrees":
+        return text + ": " + " ".join(tax_bridge.describe_map_disagreement(row, tax_year=year) for row in item["detail"])
+    if item["id"] == "null_use_type_active" and item["detail"].get("transfers_first"):
+        return f"{text}. {item['detail']['transfers_first']}"
+    return text + "."
+
+
+def _health_report(result: dict[str, Any]) -> str:
+    """Each blocker and warning with its count, sample ids, and the command that clears it."""
+    if result["ok"] and not result["warnings"]:
+        return f"Ledger health {result['year']}: books clean"
+    lines = [
+        f"Ledger health {result['year']}: "
+        + ("books clean" if result["ok"] else f"{len(result['blockers'])} blocker(s)")
+    ]
+    for label, items in (("BLOCKER", result["blockers"]), ("WARN", result["warnings"])):
+        for item in items:
+            lines.append(f"[{label}] {item['id']}: {blocker_text(item, result['year'])}")
+            if item.get("sample_ids"):
+                shown = item["sample_ids"][:5]
+                more = int(item["count"]) - len(shown)
+                lines.append(f"  ids: {', '.join(shown)}" + (f" (+{more} more)" if more > 0 else ""))
+            lines.append(f"  Next: {item['next']}")
+    return "\n".join(lines)
 
 
 def handle_health(args, conn, rules_path: Path | None = None) -> dict[str, Any]:
@@ -481,6 +603,5 @@ def handle_health(args, conn, rules_path: Path | None = None) -> dict[str, Any]:
     return {
         "data": result,
         "summary": {"year": result["year"], "ok": result["ok"], "blockers": len(result["blockers"])},
-        "cli_report": f"Ledger health {result['year']}: "
-                      + ("books clean" if result["ok"] else f"{len(result['blockers'])} blocker(s)"),
+        "cli_report": _health_report(result),
     }

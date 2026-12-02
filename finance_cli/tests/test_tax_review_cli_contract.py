@@ -178,6 +178,10 @@ def test_argparse_dests_match_the_tax_review_handler_contract() -> None:
     ns = parser.parse_args(["tax", "handoff", "--gate", "send", "--ack-deadline"])
     assert ns.gate == "send" and ns.ack_deadline is True
 
+    ns = parser.parse_args(["tax", "gate", "--year", "2025", "--ack-deadline"])
+    assert ns.year == 2025 and ns.ack_deadline is True
+    assert parser.parse_args(["tax", "gate"]).ack_deadline is False
+
     ns = parser.parse_args(
         ["tax", "gate-event", "record", "--type", "submitted", "--jurisdiction", "federal", "--at", "2026-04-15T10:00:00",
          "--tz", "America/New_York", "--evidence", "e.png"]
@@ -189,8 +193,11 @@ def test_argparse_dests_match_the_tax_review_handler_contract() -> None:
     ns = parser.parse_args(["tax", "entry", "verify", "--readback", "r.json", "--payload", "p.json"])
     assert (ns.readback, ns.payload) == ("r.json", "p.json")
 
-    ns = parser.parse_args(["tax", "review", "plan", "--snapshot", "snap_1"])
-    assert ns.snapshot == "snap_1"
+    ns = parser.parse_args(
+        ["tax", "review", "plan", "--snapshot", "snap_1", "--author-run", "run-1", "--author-provider", "anthropic",
+         "--author-model", "claude-opus"]
+    )
+    assert (ns.snapshot, ns.author_run, ns.author_provider, ns.author_model) == ("snap_1", "run-1", "anthropic", "claude-opus")
     assert parser.parse_args(["tax", "review", "submit", "--file", "v.json"]).file == "v.json"
     assert parser.parse_args(["tax", "presend-packet", "--output-dir", "out"]).output_dir == "out"
     assert parser.parse_args(["tax", "deadline", "--jurisdiction", "NY"]).jurisdiction == "NY"

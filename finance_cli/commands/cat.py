@@ -14,7 +14,16 @@ from finance_cli.exceptions import NotFoundError, ValidationError
 
 from ..ai_categorizer import categorize_uncategorized, configured_provider, rows_to_send
 from ..categorizer import AUTO_CATEGORIZABLE_SQL, match_transaction, normalize_description, plan_match
-from ..ledger_guard import LedgerPlan, LedgerRowChange, commit_plan, count_key, preview_plan, write_counts
+from ..ledger_guard import (
+    LedgerPlan,
+    LedgerRowChange,
+    commit_plan,
+    count_key,
+    preview_plan,
+    reject_placeholder,
+    write_counts,
+)
+from ..use_type_plan import use_type_applies_sql
 from ..user_rules import (
     CANONICAL_CATEGORIES,
     get_category_override,
@@ -23,7 +32,7 @@ from ..user_rules import (
     resolve_category_alias,
 )
 from .common import get_category_id_by_name
-from .txn import _read_ids_file, _reject_placeholder_reason
+from .txn import _read_ids_file
 
 
 def _make_restore_token(payload: dict[str, Any]) -> str:
@@ -965,7 +974,7 @@ def handle_classify_use_type(
     """Classify eligible rows within inclusive date bounds, retaining the optional change reason."""
     classification_reason = str(getattr(args, "reason", None) or "").strip() or None
     if args.commit:
-        _reject_placeholder_reason(classification_reason)
+        reject_placeholder(classification_reason)
     date_from = getattr(args, "date_from", None)
     date_to = getattr(args, "date_to", None)
     date_filter = ""
@@ -977,22 +986,7 @@ def handle_classify_use_type(
         date_filter += " AND t.date <= ?"
         date_params.append(date_to)
     rules = load_rules(path=rules_path)
-    has_transfer_links = (
-        conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'transfer_links'").fetchone()
-        is not None
-    )
     # Transfer legs are never classified: payments and matched transfer legs are not income or expense.
-    transfer_filter = (
-        """
-           AND NOT EXISTS (
-               SELECT 1 FROM transfer_links tl
-                WHERE tl.status = 'matched'
-                  AND (tl.leg_a_txn_id = t.id OR tl.leg_b_txn_id = t.id)
-           )
-        """
-        if has_transfer_links
-        else ""
-    )
     rows = conn.execute(
         f"""
         SELECT t.id, t.description, t.category_source, c.name AS category_name
@@ -1000,8 +994,7 @@ def handle_classify_use_type(
           LEFT JOIN categories c ON c.id = t.category_id
          WHERE t.is_active = 1
            AND t.use_type IS NULL
-           AND COALESCE(t.is_payment, 0) = 0
-           {transfer_filter}
+           AND {use_type_applies_sql(conn)}
            {date_filter}
         """,
         date_params,

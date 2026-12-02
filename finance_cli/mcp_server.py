@@ -11851,6 +11851,7 @@ def rulings_add(
     personal_category: Optional[str] = None,
     business_pct: Optional[float] = None,
     business_pct_bp: Optional[int] = None,
+    business_amount_cents: Optional[int] = None,
     use_type: Optional[str] = None,
     treatment: Optional[str] = None,
     schedule_c_line: Optional[str] = None,
@@ -11882,7 +11883,8 @@ def rulings_add(
     exactly what happened; describe the rule as in effect only when they say so. Once active, the rule is also applied
     to matching transactions as they are imported, synced from a bank or added: the import's card shows it, and
     undoing that import undoes it. Proposing the same rule again finds the stored one. business_pct is a percent
-    (50 = 50%). reason (shown on the card) defaults to the rule in words. To the user it is "your rule" and its
+    (50 = 50%); business_amount_cents is an exact business amount of the one payment txn_ids names (the rest is
+    personal), never with business_pct. reason (shown on the card) defaults to the rule in words. To the user it is "your rule" and its
     effect a business/personal split; never say ruling or name a tool.
     """
     return _call(rulings_cmd.handle_adopt, {
@@ -11892,7 +11894,8 @@ def rulings_add(
         "account_id_single": None, "category": category, "category_id": None,
         "business_category": business_category, "personal_category": personal_category,
         "personal_category_id": None, "business_pct": business_pct,
-        "business_pct_bp": business_pct_bp, "use_type": use_type, "treatment": treatment,
+        "business_pct_bp": business_pct_bp, "business_cents": business_amount_cents,
+        "use_type": use_type, "treatment": treatment,
         "schedule_c_line": schedule_c_line, "effective_from": effective_from,
         "effective_to": effective_to, "intake_fact_key": intake_fact_key, "priority": priority,
         "ack_vendors": ack_vendors, "year": year,
@@ -12093,6 +12096,56 @@ def transfers_unlink(
         txn.handle_transfers_unlink,
         {"link_id": link_id, "commit": commit, "reason": reason, "expect_plan": expect_plan, "surface": "mcp"},
     )
+
+
+@mcp.tool(
+    sync_behavior="db_write",
+    approval_required=True,
+    read_only=False,
+    preview_arg=("commit", False),
+)
+def txn_evidence_add(
+    txn_id: str,
+    artifact_id: str,
+    kind: str = "receipt",
+    commit: bool = False,
+    reason: Optional[str] = None,
+    expect_plan: Optional[str] = None,
+) -> dict:
+    """Preview or commit linking a stored artifact (receipt, invoice, other) to the transaction it supports.
+
+    Store the file first with agent_artifact_put; artifact ids come from agent_artifact_list.
+
+    Examples:
+        txn_evidence_add(txn_id="a1b2...", artifact_id="artifact_...")
+        txn_evidence_add(txn_id="a1b2...", artifact_id="artifact_...", commit=True, reason="Staples receipt", expect_plan="sha256:...")
+    """
+    from finance_cli import txn_evidence
+
+    return _call(
+        txn_evidence.handle_add,
+        {
+            "txn_id": txn_id,
+            "artifact_id": artifact_id,
+            "kind": kind,
+            "commit": commit,
+            "reason": reason,
+            "expect_plan": expect_plan,
+            "surface": "mcp",
+        },
+    )
+
+
+@mcp.tool(sync_behavior="no_sync", read_only=True)
+def txn_evidence_list(txn_id: str) -> dict:
+    """List the receipts and other stored files linked to one transaction.
+
+    Examples:
+        txn_evidence_list(txn_id="a1b2...")
+    """
+    from finance_cli import txn_evidence
+
+    return _call(txn_evidence.handle_list, {"txn_id": txn_id})
 
 
 @mcp.tool(sync_behavior="no_sync", read_only=True)
@@ -12317,15 +12370,17 @@ def bank_account_activate(id: str, dry_run: bool = False) -> dict:
 
 @mcp.tool(sync_behavior="no_sync", read_only=True)
 def interventions_get(surface: str = "agent_prompt") -> dict:
-    """Return the top-ranked interventions for the requested surface.
+    """Return the ranked interventions for the requested surface.
 
     Pure read - does NOT log fires to intervention_log. Use this when you
     need to know what CashNerd would coach the user on right now.
 
     Surfaces:
-      - "dashboard"     -> top 1 (single highest-value intervention)
-      - "agent_prompt"  -> top 3 (default; matches the agent system-prompt block)
-      - "action_queue"  -> top 5 (everything ranked above the noise floor)
+      - "dashboard"     -> top 1 (the Dashboard hero)
+      - "agent_prompt"  -> everything the Dashboard shows: its hero, then its queued
+                           cards (default; the same items as the system-prompt block)
+      - "action_queue"  -> the Dashboard's queued cards: the next 3 with an action,
+                           the hero excluded
     """
     return _call(
         intervention_cmd.handle_get,
@@ -13686,7 +13741,8 @@ def budget_forecast(month: Optional[str] = None, view: str = "all") -> dict:
     """Forecast month-end spending vs budget.
 
     ``forecast`` is null when ``pace_ready`` is false (the data reaches neither today nor the
-    month's end): ``on_track.answer`` says why; project nothing yourself.
+    month's end, or covers only the month's first 3 days): ``on_track.answer`` says why; project
+    nothing yourself.
     """
     return _call(budget.handle_forecast, {"month": month, "view": view})
 
@@ -13697,7 +13753,7 @@ def budget_alerts(month: Optional[str] = None, view: str = "all") -> dict:
 
     When ``pace_ready`` is false only budgets already exceeded are listed, the day counts are
     absent and ``ok_count``, ``alert_count`` and ``warn_count`` are null: nothing is at risk or on
-    track until the data reaches today (``on_track.answer``).
+    track until the data reaches today and covers more than the month's first 3 days (``on_track.answer``).
     """
     return _call(budget.handle_alerts, {"month": month, "view": view, "surface": "mcp"})
 
@@ -20093,7 +20149,8 @@ def tax_prior_year_import(
     commit: bool = False,
     reason: Optional[str] = None,
 ) -> dict:
-    """Preview or commit a prior-year return import. Requires `tax prep enable` for the year."""
+    """Preview or commit a prior-year return import. `year` is the prior return's own year (default: the year
+    before the one being prepared); requires `tax prep enable` for `year + 1`, the year being prepared."""
     return _call(
         _tax_gated_handler("tax.prior-year.import"),
         {"year": year, "from_json": from_json, "commit": commit, "reason": reason},
@@ -20143,6 +20200,9 @@ def tax_review(
     action: str = "plan",
     year: Optional[int] = None,
     snapshot: Optional[str] = None,
+    author_run: Optional[str] = None,
+    author_provider: Optional[str] = None,
+    author_model: Optional[str] = None,
     file: Optional[str] = None,
     source: Optional[str] = None,
     kind: Optional[str] = None,
@@ -20162,7 +20222,8 @@ def tax_review(
 ) -> dict:
     """Return review step: action is plan | submit | item | item-add | disposition. Requires `tax prep enable`.
 
-    Preview by default; `commit=True` needs `reason`. Waiving a blocker needs by="user", a verbatim
+    Preview by default; `commit=True` needs `reason`. `plan` names the preparer with `author_run`,
+    `author_provider` and `author_model`. Waiving a blocker needs by="user", a verbatim
     `user_ack`, and an `amendment_plan` JSON string; deferring a blocker is refused.
     """
     handler = _tax_action_handler("tax_review", _TAX_REVIEW_ACTIONS, action)
@@ -20171,6 +20232,9 @@ def tax_review(
         {
             "year": year,
             "snapshot": snapshot,
+            "author_run": author_run,
+            "author_provider": author_provider,
+            "author_model": author_model,
             "file": file,
             "source": source,
             "kind": kind,
@@ -20321,7 +20385,8 @@ def tax_presend_packet(
 
 @mcp.tool(sync_behavior="no_sync", read_only=True, regulated_scope=False)
 def tax_deadline(year: Optional[int] = None, jurisdiction: str = "federal") -> dict:
-    """Filing deadline in taxpayer-local time: due_local, tz, extended, minutes_remaining, ack_required.
+    """Filing deadline in taxpayer-local time: due_display (the due date as shown to the user), due_local, tz, extended,
+    minutes_remaining, ack_required.
 
     Refuses with `deadline_unverified` when the deadline table entry is not verified.
     """

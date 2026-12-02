@@ -28,6 +28,9 @@ expectations:
     doc_type: 1099-INT
     fetch_recipe: bank-tax-documents
     corrected_check_after: "{next_year}-03-15"
+    # Expected only where the books give a reason: the account's interest income (box 1 rows) for
+    # the year reaches the Form 1099-INT reporting threshold (tax tables form_1099_thresholds.int_cents).
+    ledger_basis: {box: "1", threshold: int_cents}
   - source_kind: payment_processor
     doc_type: 1099-K
     fetch_recipe: processor-tax-documents

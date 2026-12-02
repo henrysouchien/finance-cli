@@ -13,6 +13,7 @@ import difflib
 import hashlib
 import json
 import re
+import shlex
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -28,6 +29,7 @@ from .ledger_guard import (
     commit_plan,
     count_key,
     preview_plan,
+    reject_placeholder,
     write_counts,
 )
 
@@ -81,6 +83,26 @@ def split_cents(amount_cents: int, business_pct_bp: int) -> tuple[int, int]:
     business_abs = (abs(amount) * bp + 5000) // 10000
     business = business_abs if amount >= 0 else -business_abs
     return business, amount - business
+
+
+def ruling_shares(ruling: Mapping[str, Any], amount_cents: int) -> tuple[int, int]:
+    """The business and personal shares a split ruling gives one payment, signed like the payment: the exact business
+    amount when the ruling carries one (``business_cents``), else its percentage (:func:`split_cents`)."""
+    amount = int(amount_cents)
+    cents = ruling.get("business_cents")
+    if cents is not None:
+        business = abs(int(cents)) if amount >= 0 else -abs(int(cents))
+        return business, amount - business
+    return split_cents(amount, int(ruling["business_pct_bp"]))
+
+
+def _share_bp(ruling: Mapping[str, Any], amount_cents: int) -> int:
+    """The business share as basis points (the split halves' ``split_pct``): the ruling's percentage, or the exact
+    amount's share of this payment."""
+    if ruling.get("business_cents") is not None:
+        amount = abs(int(amount_cents))
+        return (abs(int(ruling["business_cents"])) * 10000 + amount // 2) // amount if amount else 0
+    return int(ruling["business_pct_bp"])
 
 
 def compute_vendors_ack_hash(vendors: Iterable[str]) -> str:
@@ -155,7 +177,7 @@ def _det_id(*parts: Any) -> str:
 
 _RULING_FIELDS = (
     "id", "label", "status", "match_scope", "match_spec", "category_id",
-    "personal_category_id", "use_type", "business_pct_bp", "treatment",
+    "personal_category_id", "use_type", "business_pct_bp", "business_cents", "treatment",
     "schedule_c_line", "effective_from", "effective_to", "source", "evidence",
     "intake_fact_key", "priority", "created_batch", "confirmed_at",
 )
@@ -181,9 +203,46 @@ def _normalize_ruling(data: Mapping[str, Any]) -> dict[str, Any]:
             ruling["business_pct_bp"] = int(ruling["business_pct_bp"])
         except Exception:
             raise ValidationError(f"business_pct_bp must be an integer; got {ruling['business_pct_bp']!r}")
+    if ruling.get("business_cents") is not None:
+        try:
+            ruling["business_cents"] = int(ruling["business_cents"])
+        except Exception:
+            raise ValidationError(f"business_cents must be an integer; got {ruling['business_cents']!r}")
     if ruling.get("priority") is None:
         ruling["priority"] = 0
     return ruling
+
+
+def _validate_business_cents(conn: Any, r: Mapping[str, Any], spec: Mapping[str, Any]) -> None:
+    """An exact business amount belongs to one payment: a ``txn_ids`` ruling naming exactly one transaction, a
+    ledger split, never with a percentage, and strictly inside that payment's amount."""
+    cents = r.get("business_cents")
+    if cents is None:
+        return
+    ids = [str(x) for x in spec.get("txn_ids") or []] if isinstance(spec, Mapping) else []
+    if r.get("business_pct_bp") is not None:
+        raise ValidationError("a ruling has a business percentage or an exact business amount, not both",
+                              error_code="business_share_conflict")
+    if r.get("match_scope") != "txn_ids" or len(ids) != 1:
+        raise ValidationError(
+            "an exact business amount (--business-amount-cents) applies to one payment: scope the ruling to that "
+            "transaction (--match-scope txn_ids --txn-ids <id>); for a share of many payments use --business-pct",
+            error_code="business_amount_needs_one_transaction")
+    if str(r.get("treatment") or "ledger") != "ledger":
+        raise ValidationError("an exact business amount splits the transaction in the ledger (treatment ledger)",
+                              error_code="business_amount_needs_ledger_treatment")
+    if int(cents) <= 0:
+        raise ValidationError("business_cents must be a positive number of cents", error_code="invalid_business_amount")
+    if conn is not None and _table_exists(conn, "transactions"):
+        txn = _fetchone(conn, "SELECT amount_cents FROM transactions WHERE id = ?", (ids[0],))
+        if txn is None:
+            raise NotFoundError(f"Transaction {ids[0]} not found")
+        amount = abs(int(txn["amount_cents"] or 0))
+        if not int(cents) < amount:
+            raise ValidationError(
+                f"the business amount ${int(cents) / 100:,.2f} must be less than the payment's ${amount / 100:,.2f} "
+                "(the whole payment is --use-type Business)",
+                error_code="business_amount_out_of_range")
 
 
 def _category_name(conn: Any, category_id: Any) -> str | None:
@@ -257,6 +316,7 @@ def validate_ruling(
     spec = r.get("match_spec") or {}
     if not isinstance(spec, Mapping):
         raise ValidationError("match_spec must be a mapping / JSON object")
+    _validate_business_cents(conn, r, spec)
 
     # A ruling's categories are categories the ledger has. A name that matches none would be planned as itself and the
     # write refused on the category reference only after the user approved the card.
@@ -290,6 +350,7 @@ def validate_ruling(
                 f"evidence for source='user' rulings is missing {', '.join(missing)}: "
                 "JSON with quote, origin, captured_at is required"
             )
+        reject_placeholder(parsed.get("quote"), flag="--evidence quote")
 
     # Category-scoped percent rulings need the vendor acknowledgement.
     if scope == "category" and bp is not None and 0 < int(bp) < 10000:
@@ -312,43 +373,68 @@ def validate_ruling(
                 f"got {ack_vendors!r}"
             )
 
-    # Schedule C line is a declared expectation against schedule_c_map.
+    # Schedule C line is a declared expectation against schedule_c_map. A row's line is its category's map line, so
+    # the categories checked are the ruling's own, or for a ledger ruling that keeps each row's category, the
+    # categories of the rows it matches (a filing adjustment carries its own line).
     schedule_line = r.get("schedule_c_line")
-    if schedule_line and conn is not None and r.get("category_id"):
+    if schedule_line and conn is not None:
         resolved_year = tax_year or year
         if resolved_year is None and r.get("effective_from"):
             try:
                 resolved_year = int(str(r["effective_from"])[:4])
             except Exception:
                 resolved_year = None
-        rows: list[dict[str, Any]] = []
-        if _table_exists(conn, "schedule_c_map"):
-            if resolved_year is not None:
-                rows = _fetchall(
-                    conn,
-                    "SELECT schedule_c_line, line_number FROM schedule_c_map WHERE category_id=? AND tax_year=?",
-                    (str(r["category_id"]), int(resolved_year)),
-                )
-            else:
-                rows = _fetchall(
-                    conn,
-                    "SELECT schedule_c_line, line_number FROM schedule_c_map WHERE category_id=?",
-                    (str(r["category_id"]),),
-                )
-        if rows:
-            allowed = {str(x["schedule_c_line"]) for x in rows} | {str(x["line_number"]) for x in rows}
-            if str(schedule_line) not in allowed:
-                raise ValidationError(
-                    f"schedule_c_line {schedule_line!r} does not match schedule_c_map "
-                    f"for category {r['category_id']!r} (tax year {resolved_year}): "
-                    f"expected one of {sorted(allowed)}"
-                )
-        elif resolved_year is not None:
-            raise ValidationError(
-                f"schedule_c_line {schedule_line!r} cannot be validated: no schedule_c_map "
-                f"row for category {r['category_id']!r} in tax year {resolved_year}"
-            )
+        if r.get("category_id"):
+            category_ids: set[str | None] = {str(r["category_id"])}
+        elif str(r.get("treatment") or "ledger") == "ledger":
+            category_ids = {
+                str(t["category_id"]) if t.get("category_id") else None
+                for t in _candidate_txns(conn, resolved_year) if _ruling_matches_txn(r, t, conn)
+            }
+        else:
+            category_ids = set()
+        for category_id in sorted(category_ids, key=lambda value: value or ""):
+            _check_schedule_c_line(conn, str(schedule_line), category_id, resolved_year)
     return r
+
+
+def _check_schedule_c_line(conn: Any, schedule_line: str, category_id: str | None, year: int | None) -> None:
+    """Raise unless ``category_id``'s Schedule C map row (for ``year``) puts its rows on ``schedule_line``."""
+    in_year = f" in tax year {year}" if year is not None else ""
+    year_flag = f" --year {int(year)}" if year is not None else ""
+    if category_id is None:
+        raise ValidationError(
+            f"schedule_c_line {schedule_line!r} cannot hold: rows this ruling matches have no category, and a row "
+            "reaches a Schedule C line only through its category's map row; give the ruling --category",
+            error_code="schedule_c_line_mismatch",
+            next_steps=["finance_cli rulings add --help"],
+        )
+    name = _category_name(conn, category_id) or category_id
+    rows: list[dict[str, Any]] = []
+    if _table_exists(conn, "schedule_c_map"):
+        sql = "SELECT schedule_c_line, line_number FROM schedule_c_map WHERE category_id=?"
+        params: tuple[Any, ...] = (category_id,)
+        if year is not None:
+            sql += " AND tax_year=?"
+            params += (int(year),)
+        rows = _fetchall(conn, sql, params)
+    line_arg = shlex.quote(schedule_line) if re.fullmatch(r"\d+[a-z]?", schedule_line) else "'<line>'"
+    map_line = f"finance_cli tax map set-line{year_flag} --category {shlex.quote(name)} --line {line_arg}"
+    if rows:
+        allowed = {str(x["schedule_c_line"]) for x in rows} | {str(x["line_number"]) for x in rows}
+        if schedule_line not in allowed:
+            raise ValidationError(
+                f"schedule_c_line {schedule_line!r} does not match schedule_c_map for category {name!r}{in_year}: "
+                f"expected one of {sorted(allowed)}",
+                error_code="schedule_c_line_mismatch",
+                next_steps=[map_line],
+            )
+    elif year is not None:
+        raise ValidationError(
+            f"schedule_c_line {schedule_line!r} cannot hold: category {name!r} has no Schedule C map row{in_year}",
+            error_code="schedule_c_line_mismatch",
+            next_steps=[map_line],
+        )
 
 
 def _default_status(source: str, explicit: Any) -> str:
@@ -390,6 +476,7 @@ def _ruling_id(ruling: Mapping[str, Any]) -> str:
         json.dumps(ruling.get("match_spec") or {}, sort_keys=True, default=str),
         ruling.get("category_id"), ruling.get("business_pct_bp"), ruling.get("source") or "agent",
         ruling.get("effective_from"),
+        *((ruling["business_cents"],) if ruling.get("business_cents") is not None else ()),
     )
 
 
@@ -397,7 +484,7 @@ def _ruling_id(ruling: Mapping[str, Any]) -> str:
 # or stored id: proposing a rule again (reworded, or once by the agent and once from the user's words) finds the one
 # already stored.
 _RULE_FIELDS = (
-    "match_scope", "category_id", "personal_category_id", "business_pct_bp", "use_type", "treatment",
+    "match_scope", "category_id", "personal_category_id", "business_pct_bp", "business_cents", "use_type", "treatment",
     "effective_from",
 )
 
@@ -455,6 +542,7 @@ def create_ruling(
         "personal_category_id": validated.get("personal_category_id"),
         "use_type": validated.get("use_type"),
         "business_pct_bp": validated.get("business_pct_bp"),
+        "business_cents": validated.get("business_cents"),
         "treatment": str(validated.get("treatment") or "ledger"),
         "schedule_c_line": validated.get("schedule_c_line"),
         "effective_from": validated.get("effective_from"),
@@ -500,17 +588,50 @@ def create_ruling(
     public["match_spec"] = validated.get("match_spec") or {}
     public["evidence"] = _parse_json(row["evidence"], None)
     public["ruling_id"] = ruling_id
+    # The step that actually comes next: a preview's is saving this same ruling; a saved proposal's is the user's
+    # confirm; a saved active ruling's is previewing what applying it changes.
+    if not commit and changes:
+        next_command = _save_command(validated, row, year=year or tax_year, ack_vendors=ack_vendors, plan_hash=plan.hash)
+    elif status == "proposed":
+        next_command = f"finance_cli rulings confirm {ruling_id}"
+    else:
+        ruling_year = year or tax_year or (str(row["effective_from"])[:4] if row.get("effective_from") else "<year>")
+        next_command = f"finance_cli rulings preview --year {ruling_year}"
     result = _finish(
         conn, plan, commit=commit, expect_plan=expect_plan, actor=actor, surface=surface,
-        next_command=f"finance_cli rulings confirm {ruling_id}" if status == "proposed" else None,
-        extra={"ruling": public, "ruling_id": ruling_id, "id": ruling_id, "status": status},
+        next_command=None, extra={"ruling": public, "ruling_id": ruling_id, "id": ruling_id, "status": status},
     )
+    result["next"] = next_command
     if commit and status == "active":
         _stamp_confirmed_at(conn, [ruling_id])
         stamped = _fetchone(conn, "SELECT confirmed_at FROM rulings WHERE id=?", (ruling_id,))
         if stamped and isinstance(result.get("ruling"), dict):
             result["ruling"]["confirmed_at"] = stamped.get("confirmed_at")
     return result
+
+
+def _save_command(validated: Mapping[str, Any], row: Mapping[str, Any], *, year: Any, ack_vendors: Any,
+                  plan_hash: str) -> str:
+    """`rulings add` that saves exactly the previewed ruling (same plan hash)."""
+    tokens = ["finance_cli", "rulings", "add", "--label", str(row["label"]), "--match-scope", str(row["match_scope"]),
+              "--match-spec", json.dumps(validated.get("match_spec") or {}, sort_keys=True)]
+    for flag, key in (("--category-id", "category_id"), ("--personal-category-id", "personal_category_id"),
+                      ("--use-type", "use_type"), ("--business-pct-bp", "business_pct_bp"),
+                      ("--business-amount-cents", "business_cents"),
+                      ("--treatment", "treatment"), ("--schedule-c-line", "schedule_c_line"),
+                      ("--effective-from", "effective_from"), ("--effective-to", "effective_to"),
+                      ("--source", "source"), ("--intake-fact-key", "intake_fact_key"), ("--status", "status")):
+        if row.get(key) is not None:
+            tokens.extend([flag, str(row[key])])
+    if row.get("evidence") is not None:
+        tokens.extend(["--evidence", str(row["evidence"])])
+    if row.get("priority"):
+        tokens.extend(["--priority", str(row["priority"])])
+    if year is not None:
+        tokens.extend(["--year", str(year)])
+    if ack_vendors is not None:
+        tokens.extend(["--ack-vendors", str(ack_vendors)])
+    return shlex.join(tokens) + f' --commit --reason "<why>" --expect-plan {plan_hash}'
 
 
 def _stamp_confirmed_at(conn: Any, ruling_ids: list[str]) -> None:
@@ -524,19 +645,44 @@ def _stamp_confirmed_at(conn: Any, ruling_ids: list[str]) -> None:
         conn.commit()
 
 
+def _matched_in_words(ruling: Mapping[str, Any], spec: Mapping[str, Any]) -> str:
+    """What a ruling matches, from every field of its match spec (pattern, direction, accounts, ids, category)."""
+    sign = str(spec.get("amount_sign") or "any").lower()
+    noun = {"credit": "deposits", "debit": "payments out"}.get(sign, "payments")
+    scope = ruling.get("match_scope")
+    quoted = lambda value: f"\u201c{value}\u201d"  # noqa: E731
+    if scope == "txn_ids":
+        ids = [str(x) for x in spec.get("txn_ids") or []]
+        return f"the {len(ids)} selected transaction{'s' if len(ids) != 1 else ''}"
+    if scope == "account":
+        accounts = [str(x) for x in spec.get("account_ids") or []]
+        return f"{noun} in account{'s' if len(accounts) != 1 else ''} {', '.join(accounts)}"
+    if scope == "category":
+        return f"{noun} categorized {quoted(spec.get('category') or ruling.get('category_id'))}"
+    contains = spec.get("description_contains") or []
+    if isinstance(contains, str):
+        contains = [contains]
+    parts = []
+    if contains:
+        parts.append("containing " + " or ".join(quoted(c) for c in contains))
+    if spec.get("description_regex"):
+        parts.append(f"whose description matches the pattern {quoted(spec['description_regex'])}")
+    if spec.get("account_ids"):
+        parts.append("in account " + ", ".join(str(x) for x in spec["account_ids"]))
+    if not parts:
+        return f"{noun} matched by {quoted(ruling.get('label'))}"
+    return f"{noun} " + " and ".join(parts)
+
+
 def ruling_in_words(ruling: Mapping[str, Any]) -> str:
     """The rule as the user reads it on the card and in the result: what it matches and what it does."""
     spec = ruling.get("match_spec") or {}
     if isinstance(spec, str):
         spec = _parse_json(spec, {})
-    contains = spec.get("description_contains") or []
-    if isinstance(contains, str):
-        contains = [contains]
-    matched = (
-        "payments containing " + " or ".join(f"\u201c{c}\u201d" for c in contains)
-        if contains else f"payments matched by \u201c{ruling.get('label')}\u201d"
-    )
+    matched = _matched_in_words(ruling, spec if isinstance(spec, Mapping) else {})
     bp = ruling.get("business_pct_bp")
+    if ruling.get("business_cents") is not None:
+        return f"Count ${int(ruling['business_cents']) / 100:,.2f} of {matched} as business, the rest personal"
     if bp is not None:
         return f"Count {matched} as {int(bp) / 100:g}% business"
     if ruling.get("use_type"):
@@ -554,6 +700,12 @@ def ruling_for_taxes(conn: Any, ruling: Mapping[str, Any]) -> str | None:
         name = _category_name(conn, category_id)
         return f" ({name})" if name else ""
 
+    if outcome["kind"] == "split" and outcome.get("business_cents") is not None:
+        return (
+            f"For taxes, ${int(outcome['business_cents']) / 100:,.2f} of the payment is a business expense"
+            f"{_in(outcome.get('category_id'))} and the rest is personal{_in(outcome.get('personal_category_id'))}. "
+            "Both parts still count in spending."
+        )
     if outcome["kind"] == "split":
         business = int(outcome["business_pct_bp"]) / 100
         return (
@@ -703,6 +855,7 @@ def adopt_ruling(
     result["blocked"] = blocked
     result["not_applied"] = waiting
     result["took_effect"] = True
+    result["next"] = None
     result["effect"] = (
         f"The rule is active. The user's approval just changed {len(applied)} of the transactions already here"
         + (f"; {len(blocked)} year(s) were not applied because of conflicting rules." if blocked else ".")
@@ -963,6 +1116,12 @@ def _ruling_matches_txn(ruling: Mapping[str, Any], txn: Mapping[str, Any], conn:
 
 
 def _effective_outcome(ruling: Mapping[str, Any]) -> dict[str, Any]:
+    if ruling.get("business_cents") is not None:
+        return {
+            "kind": "split", "business_pct_bp": None, "business_cents": int(ruling["business_cents"]),
+            "use_type": None, "category_id": ruling.get("category_id"),
+            "personal_category_id": ruling.get("personal_category_id"),
+        }
     bp = ruling.get("business_pct_bp")
     bp_int = int(bp) if bp is not None else None
     if bp_int is not None and 0 < bp_int < 10000:
@@ -986,7 +1145,8 @@ def _effective_outcome(ruling: Mapping[str, Any]) -> dict[str, Any]:
 
 def _outcome_signature(ruling: Mapping[str, Any]) -> tuple[Any, ...]:
     o = _effective_outcome(ruling)
-    return (o["kind"], o.get("business_pct_bp"), o.get("use_type"), o.get("category_id"), o.get("personal_category_id"))
+    return (o["kind"], o.get("business_pct_bp"), o.get("business_cents"), o.get("use_type"), o.get("category_id"),
+            o.get("personal_category_id"))
 
 
 def _precedence_key(ruling: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -1063,7 +1223,7 @@ def _evaluate_rows(
             "effective_from": top.get("effective_from"),
             "date": txn.get("date"), "description": txn.get("description"),
             "account_id": txn.get("account_id"), "amount_cents": int(txn.get("amount_cents") or 0),
-            "business_pct_bp": outcome.get("business_pct_bp"),
+            "business_pct_bp": outcome.get("business_pct_bp"), "business_cents": outcome.get("business_cents"),
             "use_type": outcome.get("use_type"), "category_id": outcome.get("category_id"),
             "personal_category_id": outcome.get("personal_category_id"),
             "treatment": top.get("treatment"), "schedule_c_line": top.get("schedule_c_line"),
@@ -1081,7 +1241,9 @@ def _evaluate_rows(
         business_delta = 0
         for m in won:
             bp = m.get("business_pct_bp")
-            if bp is not None:
+            if m["outcome"]["kind"] == "split":
+                business_delta += ruling_shares(m["ruling"], int(m["amount_cents"]))[0]
+            elif bp is not None:
                 business_delta += split_cents(int(m["amount_cents"]), int(bp))[0]
             elif m.get("use_type") == "Business":
                 business_delta += int(m["amount_cents"])
@@ -1089,6 +1251,7 @@ def _evaluate_rows(
             "ruling_id": str(r["id"]), "id": str(r["id"]), "label": r.get("label"),
             "match_scope": r.get("match_scope"), "status": r.get("status"),
             "treatment": r.get("treatment"), "business_pct_bp": r.get("business_pct_bp"),
+            "business_cents": r.get("business_cents"),
             "category_id": r.get("category_id"), "personal_category_id": r.get("personal_category_id"),
             "schedule_c_line": r.get("schedule_c_line"),
             "matches": len(won), "matched_txn_ids": [m["txn_id"] for m in won],
@@ -1160,7 +1323,8 @@ def _apply_changes(
         app_id = _det_id("ruling-application", ruling_id, txn_id)
         if match["outcome"]["kind"] == "split" and str(ruling.get("treatment") or "ledger") == "ledger":
             gid = _det_id("ruling-split", ruling_id, txn_id)
-            business_cents, personal_cents = split_cents(int(txn.get("amount_cents") or 0), int(bp))
+            business_cents, personal_cents = ruling_shares(ruling, int(txn.get("amount_cents") or 0))
+            bp = _share_bp(ruling, int(txn.get("amount_cents") or 0))
             # Children first, then parent deactivation, then the application. Each half is a categorised row
             # ("Children carry `use_type`, categories and `split_pct`", 01-ledger-classification.md): the ruling's
             # category for that side, else the parent's.
@@ -1209,7 +1373,14 @@ def _apply_changes(
             }))
             applied.append({**{k: match[k] for k in ("txn_id", "ruling_id", "label", "business_pct_bp")},
                             "action": "split", "split_group_id": gid,
-                            "business_cents": business_cents, "personal_cents": personal_cents})
+                            "business_cents": business_cents, "personal_cents": personal_cents,
+                            **_applied_row(txn), "from": {"category_id": txn.get("category_id"),
+                                                           "use_type": txn.get("use_type")},
+                            # What each half becomes: its use and category (the ruling's for that side, else the row's).
+                            "to": {"business": {"use_type": "Business",
+                                                "category_id": ruling.get("category_id") or parent_category},
+                                   "personal": {"use_type": "Personal",
+                                                "category_id": ruling.get("personal_category_id") or parent_category}}})
         else:
             effective_cat = match.get("category_id")
             effective_use = match.get("use_type")
@@ -1229,8 +1400,15 @@ def _apply_changes(
                 "action": action, "split_group_id": None,
             }))
             applied.append({**{k: match[k] for k in ("txn_id", "ruling_id", "label", "business_pct_bp")},
-                            "action": action})
+                            "action": action, **_applied_row(txn),
+                            "from": {k: old[k] for k in ("category_id", "use_type") if k in old},
+                            "to": {k: new[k] for k in ("category_id", "use_type") if k in new}})
     return rows, applied, already
+
+
+def _applied_row(txn: Mapping[str, Any]) -> dict[str, Any]:
+    """The transaction a ruling changes, as a reader identifies it."""
+    return {"date": txn.get("date"), "description": txn.get("description"), "amount_cents": txn.get("amount_cents")}
 
 
 # ---------------------------------------------------------------------------
@@ -1354,7 +1532,8 @@ class RulesOnImport:
         rows = {str(row["id"]): row for row in self._rows}
         effect = sorted(
             json.dumps([m["date"], m["description"], m["amount_cents"], m["ruling_id"], m["action"],
-                        m["business_pct_bp"], m["use_type"], m["category_id"], m["personal_category_id"]], default=str)
+                        m["business_pct_bp"], m["business_cents"], m["use_type"], m["category_id"],
+                        m["personal_category_id"]], default=str)
             for m in evaluated["matches"]
         )
         conflicts = sorted(
@@ -1377,6 +1556,13 @@ def _effect_in_words(conn: Any, match: Mapping[str, Any]) -> str:
     and put in Software"."""
     outcome = match["outcome"]
     business_category = _category_name(conn, outcome.get("category_id"))
+    if outcome["kind"] == "split" and outcome.get("business_cents") is not None:
+        personal_category = _category_name(conn, outcome.get("personal_category_id"))
+        return (
+            f"split ${int(outcome['business_cents']) / 100:,.2f} business"
+            f"{f' ({business_category})' if business_category else ''} / the rest personal"
+            f"{f' ({personal_category})' if personal_category else ''}"
+        )
     if outcome["kind"] == "split":
         business = int(outcome["business_pct_bp"]) / 100
         personal_category = _category_name(conn, outcome.get("personal_category_id"))
@@ -1446,7 +1632,8 @@ def _rule_split_of(conn: Any, txn_id: str) -> dict[str, Any] | None:
         return None
     return _fetchone(
         conn,
-        """SELECT ra.ruling_id, r.business_pct_bp FROM ruling_applications ra JOIN rulings r ON r.id = ra.ruling_id
+        """SELECT ra.ruling_id, r.business_pct_bp, r.business_cents FROM ruling_applications ra
+                  JOIN rulings r ON r.id = ra.ruling_id
             WHERE ra.txn_id = ? AND ra.action = 'split'""",
         (str(txn_id),),
     )
@@ -1463,7 +1650,7 @@ def rule_split_follows_bank(conn: Any, txn_id: str) -> None:
     parent = _fetchone(conn, "SELECT date, description, amount_cents FROM transactions WHERE id = ?", (str(txn_id),))
     if parent is None:
         return
-    shares = split_cents(int(parent["amount_cents"] or 0), int(split["business_pct_bp"]))
+    shares = ruling_shares(split, int(parent["amount_cents"] or 0))
     for side, amount in zip(("business", "personal"), shares):
         conn.execute(
             """UPDATE transactions
@@ -1568,7 +1755,10 @@ def apply_rulings(
     if not commit:
         return preview_plan(
             plan,
-            next_command=f"finance_cli rulings apply --year {int(year)} --commit --expect-plan {plan.hash}",
+            next_command=(
+                f"finance_cli rulings apply --year {int(year)} --commit "
+                f"--reason 'apply confirmed rulings for {int(year)}' --expect-plan {plan.hash}"
+            ),
             extra=extra,
         )
     if evaluated["conflicts"]:
@@ -1617,8 +1807,8 @@ def list_filing_adjustments(
         won = [m for m in all_won if str(m["txn_id"]) not in excluded]
         gross = sum(int(m["amount_cents"]) for m in won)
         bp = ruling.get("business_pct_bp")
-        if bp is not None:
-            allocated = sum(split_cents(int(m["amount_cents"]), int(bp))[0] for m in won)
+        if bp is not None or ruling.get("business_cents") is not None:
+            allocated = sum(ruling_shares(ruling, int(m["amount_cents"]))[0] for m in won)
         elif ruling.get("use_type") == "Business":
             allocated = gross
         else:
@@ -1702,6 +1892,58 @@ def _recorded_snapshot(evidence: Any) -> dict[str, Any]:
     return snapshot
 
 
+def ruling_provenance(conn: Any, ruling: Mapping[str, Any]) -> str:
+    """Who stands behind a ruling, as the user reads it: the user's own rule, or the agent's proposal and who confirmed
+    it and when (the committed ``rulings.confirm`` batch that turned it on)."""
+    source = str(ruling.get("source") or "agent")
+    if source == "user":
+        return "added by the user"
+    proposed = "proposed by the agent" if source == "agent" else "migrated from the rules file"
+    if ruling.get("status") == "proposed":
+        return f"{proposed}, not confirmed"
+    batch = None
+    if _table_exists(conn, "ledger_batches") and _table_exists(conn, "ledger_batch_rows"):
+        batch = _fetchone(
+            conn,
+            """SELECT b.actor, b.created_at FROM ledger_batches b JOIN ledger_batch_rows r ON r.batch_id = b.id
+                WHERE r.table_name = 'rulings' AND r.row_pk = ? AND b.op IN ('rulings.confirm', 'rulings.confirm_all')
+                  AND b.status = 'committed'
+                ORDER BY b.created_at DESC LIMIT 1""",
+            (str(ruling.get("id") or ruling.get("ruling_id")),),
+        )
+    if batch is not None:
+        return f"{proposed}, confirmed by the {batch['actor']} {str(batch['created_at'])[:10]}"
+    confirmed = str(ruling.get("confirmed_at") or "")[:10]
+    return f"{proposed}, confirmed{' ' + confirmed if confirmed else ''}"
+
+
+def user_overrides(conn: Any, ruling: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Rows this ruling categorized that the user recategorized since. The user's later choice owns the row's
+    category (reviewed user edits win; the rules never re-apply over it), so the ruling's category no longer describes
+    those rows: each is listed with both categories."""
+    if not _table_exists(conn, "ruling_applications"):
+        return []
+    ruling_id = str(ruling.get("id") or ruling.get("ruling_id"))
+    rows = []
+    for app in _fetchall(conn, "SELECT txn_id, action FROM ruling_applications WHERE ruling_id = ? ORDER BY txn_id",
+                         (ruling_id,)):
+        if app["action"] == "split":
+            sides = [(_det_id("ruling-split-child", ruling_id, app["txn_id"], side), field)
+                     for side, field in (("business", "category_id"), ("personal", "personal_category_id"))]
+        else:
+            sides = [(str(app["txn_id"]), "category_id")]
+        for row_id, field in sides:
+            expected = ruling.get(field)
+            row = _fetchone(conn, "SELECT id, category_id, category_source, is_active FROM transactions WHERE id = ?",
+                            (row_id,))
+            if (not expected or row is None or not row["is_active"] or row["category_source"] != "user"
+                    or str(row["category_id"] or "") == str(expected)):
+                continue
+            rows.append({"txn_id": row_id, "rule_category": _category_name(conn, expected),
+                         "row_category": _category_name(conn, row["category_id"])})
+    return rows
+
+
 def list_rulings(
     conn: Any,
     *,
@@ -1723,7 +1965,8 @@ def list_rulings(
                 continue
             if row.get("effective_to") and str(row["effective_to"]) < f"{y:04d}-01-01":
                 continue
-        out.append(_public_ruling(row))
+        out.append({**_public_ruling(row), "provenance": ruling_provenance(conn, row),
+                    "user_overrides": user_overrides(conn, row)})
     if not stale_vs_intake:
         return out
     try:

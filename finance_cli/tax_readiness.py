@@ -11,9 +11,9 @@ from typing import Any
 
 from . import tax_adjustments, tax_bridge, tax_doc_reconcile, tax_intake
 from . import tax_payments, tax_prior_year, tax_profile, tax_sources
-from .advisory.tax_tables import UnsupportedTaxYear, default_prep_year
+from .advisory.tax_tables import UnsupportedTaxYear
 from .commands import ledger_cmd
-from .commands.common import attach_explain
+from .commands.common import attach_explain, default_prep_year
 
 
 def _context(conn, year: int) -> dict[str, Any]:
@@ -35,8 +35,9 @@ def _owned_elsewhere(item: dict[str, Any], emitted: set[str]) -> bool:
     detail = item.get("detail")
     if f"ledger:{identifier}" in emitted or f"payment:{item.get('payment_id')}" in emitted:
         return True
-    if identifier.startswith("document_missing_") and isinstance(detail, dict):
-        return f"document:{detail['issuer_key']}:{detail['doc_type']}:{detail.get('account_id') or ''}" in emitted
+    if identifier.startswith("document_missing_"):
+        expectation = item["expectation"]
+        return f"document:{expectation['issuer_key']}:{expectation['doc_type']}:{expectation.get('account_id') or ''}" in emitted
     if identifier.startswith("entry_not_ready_carryforward.") and isinstance(detail, dict):
         key = detail["entry_key"]
         return any(key.endswith("." + re.sub(r"[^A-Za-z0-9._-]", "_", value[len("carryforward:"):]))
@@ -104,7 +105,8 @@ def aggregate_readiness(conn, year: int, *, explain: bool = False,
 
     if available("profile", ("tax_profile",), getattr(tax_intake, "next_questions", None),
                  getattr(tax_profile, "list_facts", None)):
-        pending = tax_intake.next_questions(conn, year)
+        # Closeout-only questions (the return does not carry them) are the closeout checklist's, not readiness's.
+        pending = tax_intake.next_questions(conn, year, return_only=True)
         facts = tax_profile.list_facts(conn, year)
         for item in pending["pending"]:
             if item.get("status") == "needs_reconfirm":
@@ -130,10 +132,23 @@ def aggregate_readiness(conn, year: int, *, explain: bool = False,
         for source in sources["sources"]:
             if source.get("rollup") == "not_applicable":
                 continue
+            unknown = {(cell["family"], cell["period"]): cell for cell in source["unknown_cells"]}
+            # A missing form is the documents' blocker (missing_expected_document below): tax_doc_reconcile owns a
+            # form's state, which the source's form cell reads, so each missing form is reported once, with its
+            # issuer key and the attest-none step.
             for family, cells in (("month", source["matrix"]), ("form", source["expected_forms"])):
                 for period, state in cells.items():
                     state_kind = "blocked" if state.startswith("blocked") else state
-                    if state_kind in {"unknown", "requested", "blocked"}:
+                    if state_kind == "unknown" and family == "month":
+                        # A month outside the account's open/close dates clears by recording them (the update
+                        # preview lists the source's cells and the dated command); any other month by its evidence.
+                        cell = unknown[(family, period)]
+                        add(f"source:{source['id']}:{family}:{period}", "source_cell_unknown",
+                            f"{source['institution']} {period}: unknown ({cell['detail']}).",
+                            tax_sources.update_source_command(year, source["id"]) if cell["dates"]
+                            else f"finance_cli tax sources status --year {year}", owner="agent",
+                            row_ids=(source["id"],))
+                    elif state_kind in {"requested", "blocked"}:
                         add(f"source:{source['id']}:{family}:{period}", f"source_cell_{state_kind}",
                             f"{source['institution']} {period}: {state}.",
                             f"finance_cli tax sources status --year {year}", owner="agent",
@@ -166,7 +181,7 @@ def aggregate_readiness(conn, year: int, *, explain: bool = False,
         health = ledger_cmd.compute_ledger_health(conn, year)
         for item in health["blockers"]:
             add(f"ledger:{item['id']}", f"ledger_{item['id']}",
-                f"Ledger health {item['id']}: {item['count']} unresolved item(s).",
+                f"Ledger health {item['id']}: {ledger_cmd.blocker_text(item, year)}",
                 item["next"], owner="agent", row_ids=item.get("sample_ids", ()))
         for item in health.get("warnings", ()):
             warnings.append({"kind": f"ledger_{item['id']}",
@@ -175,25 +190,19 @@ def aggregate_readiness(conn, year: int, *, explain: bool = False,
     if available("payments", ("tax_payments",), getattr(tax_payments, "list_live_payments", None),
                  getattr(tax_payments, "compute_included_in_filing", None),
                  getattr(tax_payments, "payment_readiness_blockers", None)):
-        prefills = {item["payment_id"]: item
-                    for item in tax_payments.payment_readiness_blockers(conn, year)}
-        for payment in tax_payments.list_live_payments(conn, year):
-            if payment["excluded"] or tax_payments.compute_included_in_filing(payment):
-                continue
-            finding = prefills.get(payment["id"], {})
-            add(f"payment:{payment['id']}", finding.get("kind", "unverified_payment"),
-                finding.get("detail", f"{payment['jurisdiction']} payment is not included in filing: verification or designation is incomplete."),
-                f"finance_cli tax payments list --year {year}",
-                row_ids=(payment["id"], payment.get("txn_id")))
+        for item in tax_payments.payment_readiness_blockers(conn, year):
+            add(item["id"], item["kind"], item["detail"], item["next_command"],
+                row_ids=(item["payment_id"], item["txn_id"]))
 
-    if available("documents", ("tax_documents", "tax_sources", "tax_source_accounts", "tax_profile", "settings"),
+    # Expected documents read the form attestations, which include source evidence (tax_doc_reconcile.form_attestations).
+    if available("documents", ("tax_documents", "tax_sources", "tax_source_accounts", "tax_source_evidence", "tax_profile",
+                               "settings"),
                  getattr(tax_doc_reconcile, "expected", None)):
         for item in tax_doc_reconcile.expected(args, conn)["data"]["expectations"]:
             if item["status"] != "missing":
                 continue
             identity = f"{item['issuer_key']}:{item['doc_type']}:{item.get('account_id') or ''}"
-            add(f"document:{identity}", "missing_expected_document",
-                f"Expected {item['doc_type']} from {item['issuer_key']} is missing.",
+            add(f"document:{identity}", "missing_expected_document", item["summary"],
                 f"finance_cli tax doc expected --year {year}", owner="agent",
                 row_ids=(item.get("source_id"), item.get("account_id"), *item.get("document_ids", ())))
 
@@ -208,12 +217,13 @@ def aggregate_readiness(conn, year: int, *, explain: bool = False,
 
     if available("adjustments", ("tax_adjustments",), getattr(tax_adjustments, "adjustment_warnings", None)):
         for item in tax_adjustments.adjustment_warnings(conn, year):
-            add(f"adjustment:{item['adjustment_id']}", item["kind"], item["detail"],
-                f"finance_cli tax adjustments list --year {year}", row_ids=(item["adjustment_id"],))
+            add(f"adjustment:{item['adjustment_id'] or item['fact_key']}", item["kind"], item["detail"],
+                item["next_command"], row_ids=(item["adjustment_id"],))
 
     exporter = getattr(tax_bridge, "build_filing_export", None)
     exported = None
-    if available("filing_export", (), exporter) and all(
+    # The export names the frozen snapshot its payload matches, so it reads tax_filing_snapshots.
+    if available("filing_export", ("tax_filing_snapshots",), exporter) and all(
         inputs[domain] == "evaluated"
         for domain in ("profile", "sources", "ledger", "payments", "documents", "carryforwards", "adjustments")
     ):
@@ -246,7 +256,9 @@ def aggregate_readiness(conn, year: int, *, explain: bool = False,
         state = snapshot_check(conn, year)
         if state.get("status") != "missing":
             snapshot = {"id": state.get("id") or state.get("snapshot_id"),
-                        "sha256": state.get("sha256"), "stale": bool(state["stale"])}
+                        "sha256": state.get("sha256"), "stale": bool(state["stale"]), "status": state["status"],
+                        "since_filing": (state.get("since_filing") or {}).get("lines") or [],
+                        "changes": [change["summary"] for change in state.get("changes") or []]}
 
     blockers.sort(key=lambda item: item["id"])
     result = {"year": year, "blockers": [{key: value for key, value in item.items() if key != "row_ids"}
@@ -266,9 +278,24 @@ def handle_readiness(args, conn) -> dict[str, Any]:
                "blockers": len(data["blockers"]), "warnings": len(data["warnings"]),
                "not_evaluable": unevaluated, "snapshot_stale": stale}
     report = [f"Tax readiness TY{year}", f"DB: {data['context']['db_path']}",
-              f"txn_rows_in_year: {data['context']['txn_rows_in_year']}",
-              f"Blockers: {summary['blockers']}; warnings: {summary['warnings']}; not_evaluable: {unevaluated}"]
-    report.extend(f"[{item['kind']}] {item['detail']} Next: {item['next_command']}" for item in data["blockers"])
-    if data["snapshot"]:
-        report.append(f"Snapshot {data['snapshot']['id']}: {'stale' if stale else 'current'}")
+              f"txn_rows_in_year: {data['context']['txn_rows_in_year']}"]
+    snapshot = data["snapshot"]
+    if snapshot and snapshot["status"] == "filed":
+        # The handed-off return stays filed: blockers describe a new or amended filing, never the filed return.
+        report.append(f"Snapshot {snapshot['id']}: filed (the handed-off return)")
+        report.extend(snapshot["since_filing"])
+        report.append(f"For a new or amended filing only (none of this blocks the filed return): blockers: {summary['blockers']}; "
+                      f"warnings: {summary['warnings']}; not_evaluable: {unevaluated}")
+        report.extend(f"  new or amended filing: [{item['kind']}] {item['detail']} Next: {item['next_command']}" for item in data["blockers"])
+    else:
+        report.append(f"Blockers: {summary['blockers']}; warnings: {summary['warnings']}; not_evaluable: {unevaluated}")
+        report.extend(f"[{item['kind']}] {item['detail']} Next: {item['next_command']}" for item in data["blockers"])
+        if snapshot:
+            report.append(f"Snapshot {snapshot['id']}: {snapshot['status']}"
+                          + (f"; the books changed after the freeze: {'; '.join(snapshot['changes'])}" if snapshot["changes"] else ""))
+    from . import tax_review  # noqa: PLC0415 - tax_review reads readiness back lazily
+
+    # What this product does not cover for this return (information; nothing here blocks).
+    data["not_covered"] = tax_review.not_covered(conn, year)
+    report.extend(tax_review.not_covered_lines(data["not_covered"]))
     return {"data": data, "summary": summary, "cli_report": "\n".join(report)}

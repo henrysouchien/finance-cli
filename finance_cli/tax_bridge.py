@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
 import sqlite3
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
@@ -20,7 +21,9 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from . import tax_profile
-from .advisory.tax_tables import default_prep_year, load_year
+from .advisory.tax_tables import UnsupportedTaxYear, load_year
+from .commands.common import default_prep_year, fmt_dollars
+from .models import cents_to_dollars
 from .user_rules import load_rules
 
 
@@ -84,7 +87,7 @@ def _amount_contribution(row_id: str | None, actual: int, deductible: int | None
     return {"row_id": row_id, "actual_cents": actual, "deductible_cents": actual if deductible is None else deductible}
 
 
-def _expense_line(rows: list[dict[str, Any]], *, cogs: bool = False) -> dict[str, Any]:
+def _expense_line(rows: list[dict[str, Any]], *, label: str | None, cogs: bool = False) -> dict[str, Any]:
     first = rows[0]
     pct = Decimal("1") if cogs else Decimal(str(first["deduction_pct"] or 0))
     net = sum(int(row["amount_cents"]) for row in rows)
@@ -101,27 +104,43 @@ def _expense_line(rows: list[dict[str, Any]], *, cogs: bool = False) -> dict[str
         str(first["line_number"]), contributions,
         {"kind": "schedule_c_map", "map_row_ids": sorted({str(row["map_row_id"]) for row in rows}),
          "deduction_pct": float(pct), "calculation": "max(-net_cents, 0) * deduction_pct; half_up"},
-        line_label=str(first["schedule_c_line"]), deduction_pct=float(pct),
+        line_label=label, deduction_pct=float(pct),
         txn_count=len(rows), total_cents=net,
     )
 
 
-def _expense_groups(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+def _expense_groups(rows: list[dict[str, Any]], line_labels: dict[str, str]) -> list[dict[str, Any]]:
+    """Group mapped rows by line and deduction percentage; the year's tax table names each line."""
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for row in rows:
         if row["line_number"] is not None:
-            key = (str(row["line_number"]), str(row["schedule_c_line"]), str(row["deduction_pct"]))
+            key = (str(row["line_number"]), str(row["deduction_pct"]))
             groups.setdefault(key, []).append(row)
     return sorted(
-        (_expense_line(group, cogs=key[0] == "42") for key, group in groups.items()),
-        key=lambda item: (_line_key(item["line_number"]), item["line_label"], item["deduction_pct"]),
+        (_expense_line(group, label=line_labels.get(key[0]), cogs=key[0] == "42") for key, group in groups.items()),
+        key=lambda item: (_line_key(item["line_number"]), item["deduction_pct"]),
     )
 
 
+def needs_schedule_c_line(category_name: str) -> bool:
+    """Whether a business row in this category needs a Schedule C line (a map row) to reach the return.
+
+    Every business expense category does, except those the Schedule C seed declares off the form
+    (``db.SCHEDULE_C_OFF_FORM_CATEGORIES``: income-tax payments, which the return credits as payments).
+    """
+    from .db import SCHEDULE_C_OFF_FORM_CATEGORIES
+
+    wanted = str(category_name or "").strip().lower()
+    return all(name.lower() != wanted for name in SCHEDULE_C_OFF_FORM_CATEGORIES)
+
+
 def _unmapped(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Business rows that reach no Schedule C line but need one, grouped by category."""
     groups: dict[str, dict[str, Any]] = {}
     for row in rows:
-        if row["category_id"] is not None and (row["is_income"] or row["map_row_id"] is not None):
+        if row["category_id"] is not None and (
+            row["is_income"] or row["map_row_id"] is not None or not needs_schedule_c_line(row["category_name"])
+        ):
             continue
         name = str(row["category_name"])
         group = groups.setdefault(name, {"category_name": name, "total_cents": 0, "txn_count": 0})
@@ -132,6 +151,73 @@ def _unmapped(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def schedule_c_unmapped_rows(conn: sqlite3.Connection, *, start: date, end: date, tax_year: int) -> list[dict[str, Any]]:
     return _unmapped(_business_rows(conn, start=start, end=end, tax_year=tax_year))
+
+
+def schedule_c_map_disagreements(conn: sqlite3.Connection, *, tax_year: int) -> list[dict[str, Any]]:
+    """The year's Schedule C map rows whose label and line disagree with the year's form, each with its fix.
+
+    The year's tax table decides agreement (``YearTaxTables.schedule_c_row_disagreement``). The fix sets the row
+    to the line its label names; a label no line carries leaves the line to the user. A year without shipped
+    tables has no form to check rows against (readiness reports the unshipped year itself).
+    """
+    try:
+        tables = load_year(tax_year)
+    except UnsupportedTaxYear:
+        return []
+    found = []
+    for row in conn.execute(
+        """SELECT sm.id, c.name AS category_name, sm.schedule_c_line, sm.line_number
+             FROM schedule_c_map sm JOIN categories c ON c.id = sm.category_id
+            WHERE sm.tax_year = ? ORDER BY c.name, sm.id""",
+        (tax_year,),
+    ).fetchall():
+        disagreement = tables.schedule_c_row_disagreement(row["schedule_c_line"], row["line_number"])
+        if disagreement is None:
+            continue
+        line = disagreement["label_line"] or "'<line>'"
+        found.append({
+            "map_row_id": str(row["id"]), "category_name": str(row["category_name"]),
+            "schedule_c_line": row["schedule_c_line"], "line_number": str(row["line_number"]), **disagreement,
+            "next": f"finance_cli tax map set-line --year {tax_year} --category {shlex.quote(str(row['category_name']))} "
+                    f"--line {line}",
+        })
+    return found
+
+
+def describe_map_disagreement(item: dict[str, Any], *, tax_year: int) -> str:
+    """One sentence naming a disagreeing map row and what the year's form says instead."""
+    line_label = (f"TY{tax_year} line {item['line_number']} is {item['line_label']!r}" if item["line_label"]
+                  else f"TY{tax_year} has no line {item['line_number']!r}")
+    label_line = (f"{item['schedule_c_line']!r} is line {item['label_line']}" if item["label_line"]
+                  else f"no TY{tax_year} line is labelled {item['schedule_c_line']!r}")
+    return (f"Category {item['category_name']!r} is mapped to {item['schedule_c_line']!r} on line "
+            f"{item['line_number']}, but {line_label} and {label_line}.")
+
+
+def schedule_c_map_rows(conn: sqlite3.Connection, *, tax_year: int) -> list[dict[str, Any]]:
+    """The year's Schedule C map as the return reads it: each category's line, the form's label for that line,
+    its deduction percentage and, on the other-expenses line, its Part V description (the category name, as
+    :func:`_part_v_rows` labels it). A row whose label and line disagree with the form carries the fix command.
+    """
+    tables = load_year(tax_year)
+    other_expenses = tables.schedule_c_line_for("Other expenses")
+    fixes = {item["map_row_id"]: item["next"] for item in schedule_c_map_disagreements(conn, tax_year=tax_year)}
+    rows = []
+    for row in conn.execute(
+        """SELECT sm.id, c.name AS category_name, sm.schedule_c_line, sm.line_number, sm.deduction_pct
+             FROM schedule_c_map sm JOIN categories c ON c.id = sm.category_id
+            WHERE sm.tax_year = ? ORDER BY c.name""",
+        (tax_year,),
+    ).fetchall():
+        line = str(row["line_number"])
+        rows.append({
+            "map_row_id": str(row["id"]), "category_name": str(row["category_name"]), "line_number": line,
+            "line_label": tables.schedule_c_lines.get(line), "schedule_c_line": row["schedule_c_line"],
+            "deduction_pct": float(row["deduction_pct"]),
+            "part_v_description": str(row["category_name"]) if line == other_expenses else None,
+            "disagrees_next": fixes.get(str(row["id"])),
+        })
+    return sorted(rows, key=lambda item: (_line_key(item["line_number"]), item["category_name"]))
 
 
 def pl_rows(conn: sqlite3.Connection, start: date, end: date) -> list[dict[str, Any]]:
@@ -153,10 +239,111 @@ def unlinked_contract_labor(conn: sqlite3.Connection, *, tax_year: int) -> dict[
     rows = [row for row in _business_rows(conn, start=date(tax_year, 1, 1), end=date(tax_year, 12, 31), tax_year=tax_year)
             if row["line_number"] == "11" and row["contractor_payment_id"] is None]
     total = sum((Decimal(max(-int(row["amount_cents"]), 0)) * Decimal(str(row["deduction_pct"] or 0)) for row in rows), Decimal(0))
-    return {"txn_count": len(rows), "total_cents": _round_cents(total)}
+    return {"txn_count": len(rows), "total_cents": _round_cents(total),
+            "transaction_ids": [str(row["row_id"]) for row in rows]}
 
 
-def _income_lines(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
+# A Form 1099 the business issued, or the IRS receipt for filing it, is linked to one of the contractor's payments
+# with `txn evidence add --kind other`; the payments are what the form reports.
+ISSUED_FORM_EVIDENCE_KIND = "other"
+
+
+def contractor_rows_for_year(conn: sqlite3.Connection, *, tax_year: int, include_inactive: bool) -> list[dict[str, Any]]:
+    """Contractors with the year's payments, whether a Form 1099-NEC is required, and the issued-form documents
+    linked to their payments (a document on file, not a verified filing)."""
+    where_clause = "WHERE COALESCE(c.data_origin, 'user') = 'user'"
+    if not include_inactive:
+        where_clause += " AND c.is_active = 1"
+    rows = conn.execute(
+        f"""
+        SELECT c.id,
+               c.name,
+               c.tin_last4,
+               c.entity_type,
+               c.is_active,
+               c.notes,
+               COALESCE(SUM(CASE WHEN cp.tax_year = ? AND t.is_active = 1 THEN ABS(t.amount_cents) ELSE 0 END), 0) AS total_paid_cents,
+               COALESCE(SUM(CASE WHEN cp.tax_year = ? AND t.is_active = 1 AND cp.paid_via_card = 0 THEN ABS(t.amount_cents) ELSE 0 END), 0) AS non_card_paid_cents,
+               COALESCE(SUM(CASE WHEN cp.tax_year = ? AND t.is_active = 1 AND cp.paid_via_card = 1 THEN ABS(t.amount_cents) ELSE 0 END), 0) AS card_paid_cents,
+               COALESCE(SUM(CASE WHEN cp.tax_year = ? AND t.is_active = 1 THEN 1 ELSE 0 END), 0) AS payment_count
+          FROM contractors c
+          LEFT JOIN contractor_payments cp ON cp.contractor_id = c.id
+          LEFT JOIN transactions t ON t.id = cp.transaction_id
+          {where_clause}
+         GROUP BY c.id, c.name, c.tin_last4, c.entity_type, c.is_active, c.notes
+         ORDER BY c.name ASC
+        """,
+        (tax_year, tax_year, tax_year, tax_year),
+    ).fetchall()
+    threshold_cents = int(load_year(tax_year).form_1099_thresholds["nec_cents"])
+    contractor_rows: list[dict[str, Any]] = []
+    for row in rows:
+        non_card_paid_cents = int(row["non_card_paid_cents"] or 0)
+        entity_type = str(row["entity_type"] or "individual")
+        payments = [str(payment[0]) for payment in conn.execute(
+            "SELECT cp.transaction_id FROM contractor_payments cp JOIN transactions t ON t.id = cp.transaction_id "
+            "WHERE cp.contractor_id = ? AND cp.tax_year = ? AND t.is_active = 1 ORDER BY t.date, t.id",
+            (row["id"], tax_year),
+        ).fetchall()]
+        documents = [dict(document) for document in conn.execute(
+            """
+            SELECT a.id AS artifact_id, a.name, a.sha256, MIN(e.transaction_id) AS transaction_id
+              FROM contractor_payments cp
+              JOIN transaction_evidence e ON e.transaction_id = cp.transaction_id AND e.kind = ?
+              JOIN agent_artifacts a ON a.id = e.artifact_id
+             WHERE cp.contractor_id = ? AND cp.tax_year = ?
+             GROUP BY a.id, a.name, a.sha256
+             ORDER BY a.name, a.id
+            """,
+            (ISSUED_FORM_EVIDENCE_KIND, row["id"], tax_year),
+        ).fetchall()]
+        contractor_rows.append(
+            {
+                "id": str(row["id"]),
+                "name": str(row["name"] or ""),
+                "tin_last4": (str(row["tin_last4"]) if row["tin_last4"] is not None else None),
+                "entity_type": entity_type,
+                "is_active": int(row["is_active"] or 0),
+                "notes": (str(row["notes"]) if row["notes"] is not None else None),
+                "payment_count": int(row["payment_count"] or 0),
+                "total_paid_cents": int(row["total_paid_cents"] or 0),
+                "non_card_paid_cents": non_card_paid_cents,
+                "card_paid_cents": int(row["card_paid_cents"] or 0),
+                "requires_1099": non_card_paid_cents >= threshold_cents and entity_type != "corporation",
+                "payment_transaction_ids": payments,
+                "issued_form_documents": documents,
+            }
+        )
+    return contractor_rows
+
+
+def contract_labor_next_commands(conn: sqlite3.Connection, *, tax_year: int, contractor_id: str | None = None) -> list[str]:
+    """The steps that put the year's contract labor behind contractors and their issued Forms 1099: name the
+    contractor, link each unlinked Contract Labor payment, then link the issued form or its IRS receipt.
+
+    ``contractor_id`` is the contractor the user just named; with several contractors and none named, which one
+    was paid is the user's decision (``<contractor_id>``, from ``biz contractor list``)."""
+    unlinked = unlinked_contract_labor(conn, tax_year=tax_year)
+    contractors = contractor_rows_for_year(conn, tax_year=tax_year, include_inactive=False)
+    commands: list[str] = []
+    if unlinked["transaction_ids"]:
+        if not contractors:
+            # `biz contractor add` prints the link commands with the new contractor's id.
+            return [f"finance_cli biz contractor add --name '<contractor name>' --year {tax_year}"]
+        if contractor_id is None:
+            contractor_id = contractors[0]["id"] if len(contractors) == 1 else "<contractor_id>"
+        commands += [f"finance_cli biz contractor link --contractor-id {contractor_id} --transaction-id {txn_id}"
+                     for txn_id in unlinked["transaction_ids"]]
+    for row in contractors:
+        if row["requires_1099"] and not row["issued_form_documents"]:
+            commands.append(
+                f"finance_cli txn evidence add --txn {row['payment_transaction_ids'][0]} --artifact <artifact_id> "
+                f"--kind {ISSUED_FORM_EVIDENCE_KIND}"
+            )
+    return commands
+
+
+def _income_lines(rows: list[dict[str, Any]], line_labels: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
     positive, negative = [], []
     for row in rows:
         if row["is_income"]:
@@ -166,18 +353,31 @@ def _income_lines(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str,
             elif amount < 0:
                 negative.append(_amount_contribution(str(row["row_id"]), -amount))
     return (
-        _line("1", positive, {"kind": "gross_receipts", "calculation": "positive income-category business rows"}, line_label="Gross receipts", txn_count=len(positive)),
-        _line("2", negative, {"kind": "returns", "calculation": "magnitude of negative income-category business rows"}, line_label="Returns and allowances", txn_count=len(negative)),
+        _line("1", positive, {"kind": "gross_receipts", "calculation": "positive income-category business rows"}, line_label=line_labels.get("1"), txn_count=len(positive)),
+        _line("2", negative, {"kind": "returns", "calculation": "magnitude of negative income-category business rows"}, line_label=line_labels.get("2"), txn_count=len(negative)),
     )
+
+
+def _line_labels(tax_year: int) -> dict[str, str]:
+    """Schedule C line labels from the year's tax table, the one owner of line numbers and labels.
+
+    A year without shipped tables has no labels (``line_label`` None); its amounts still compute, which the
+    flat-rate estimate relies on.
+    """
+    try:
+        return load_year(tax_year).schedule_c_lines
+    except UnsupportedTaxYear:
+        return {}
 
 
 def schedule_c_transaction_groups(conn: sqlite3.Connection, *, start: date, end: date, tax_year: int) -> dict[str, Any]:
     rows = _business_rows(conn, start=start, end=end, tax_year=tax_year)
-    income, returns = _income_lines(rows)
+    line_labels = _line_labels(tax_year)
+    income, returns = _income_lines(rows, line_labels)
     return {
         "income": {**income, "total_cents": income["actual_cents"]},
         "returns": {**returns, "total_cents": returns["actual_cents"]},
-        "line_groups": _expense_groups(rows), "unmapped": _unmapped(rows),
+        "line_groups": _expense_groups(rows, line_labels), "unmapped": _unmapped(rows),
     }
 
 
@@ -220,14 +420,6 @@ def _line_9_from_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 def line_9_transaction_deduction(conn: sqlite3.Connection, *, start: date, end: date, tax_year: int) -> dict[str, Any]:
     return _line_9_from_rows(_business_rows(conn, start=start, end=end, tax_year=tax_year))
-
-
-def line_label_for_number(conn: sqlite3.Connection, *, tax_year: int, line_number: str, default: str) -> str:
-    row = conn.execute(
-        "SELECT schedule_c_line FROM schedule_c_map WHERE tax_year = ? AND line_number = ? ORDER BY rowid ASC LIMIT 1",
-        (tax_year, line_number),
-    ).fetchone()
-    return str(row["schedule_c_line"] or "").strip() or default if row is not None else default
 
 
 def _mileage_summary(conn: sqlite3.Connection, rows: list[dict[str, Any]], *, tax_year: int, start: date, end: date, vehicle: str | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -297,8 +489,10 @@ def compute_home_office(config: dict[str, str], line_31_before_home_office: int,
                              if row["item"] == "home_office_8829"
                              and row["jurisdiction"] == "US-FED" and row["included_in_filing"]]
     prior = sum(int(row["amount_cents"]) for row in carryforwards)
+    # A user who answered "no home office" has a method: none, not an unconfigured one.
+    declared_none = str(facts.get("home_office.method") or "").strip().lower() == "none"
     result: dict[str, Any] = {
-        "method": method if method in {"actual", "simplified"} else "not_configured",
+        "method": method if method in {"actual", "simplified"} else ("none" if declared_none else "not_configured"),
         "gross_income_cap_cents": cap, "tentative_deduction_cents": 0,
         "deduction_cents": 0, "income_limit_reduction_cents": 0, "blockers": [],
         "casualty_loss_deduction_cents": 0,
@@ -321,13 +515,14 @@ def compute_home_office(config: dict[str, str], line_31_before_home_office: int,
                           deduction_cents=deduction, income_limit_reduction_cents=tentative - deduction,
                           display=f"${Decimal(deduction) / 100:,.2f}")
         else:
-            result["display"] = "N/A (not yet configured)"
+            result["display"] = "None (no home office)" if declared_none else "N/A (not yet configured)"
         return result
 
     def block(code: str, key: str, message: str) -> None:
         result["blockers"].append({
             "code": code, "fact_key": key, "message": message,
-            "next_command": f"tax profile set --year {year} --fact-key {key} --value '<value>' --commit --reason '<reason>'",
+            "next_command": (f"finance_cli tax profile set --year {year} --fact-key {key} --value '<value>' "
+                             "--commit --reason '<reason>'"),
         })
 
     for legacy_key, field, fact_key in (
@@ -348,26 +543,16 @@ def compute_home_office(config: dict[str, str], line_31_before_home_office: int,
               "home_office.office_sqft cannot exceed home_office.total_sqft.")
     raw_expenses = facts.get("home_office.expenses")
     expenses: dict[str, dict[str, Any]] = {}
-    tier_names = {
-        "mortgage_interest": "otherwise_deductible", "property_taxes": "otherwise_deductible",
-        "casualty_losses": "otherwise_deductible", "depreciation": "depreciation",
-        "rent": "operating", "utilities": "operating", "insurance": "operating",
-        "repairs": "operating", "other": "operating",
-    }
+    tier_names = tax_profile.HOME_OFFICE_EXPENSE_TIERS
     if raw_expenses is None:
         block("home_office_actual_missing_expenses", "home_office.expenses",
-              "Actual home office requires home_office.expenses, including an explicit object when expenses are zero.")
-    elif not isinstance(raw_expenses, dict):
-        block("home_office_actual_invalid_expenses", "home_office.expenses",
-              "home_office.expenses must map expense names to direct_cents and indirect_cents.")
+              f"Actual home office requires home_office.expenses: {tax_profile.HOME_OFFICE_EXPENSES_SHAPE}.")
+    elif problems := tax_profile.home_office_expense_problems(raw_expenses):
+        for problem in problems:
+            block("home_office_actual_invalid_expenses", "home_office.expenses",
+                  f"{problem}. The value is {tax_profile.HOME_OFFICE_EXPENSES_SHAPE}.")
     else:
         for name, amounts in raw_expenses.items():
-            if (name not in tier_names or not isinstance(amounts, dict)
-                    or any(type(amounts.get(key)) is not int or amounts[key] < 0
-                           for key in ("direct_cents", "indirect_cents"))):
-                block("home_office_actual_invalid_expenses", "home_office.expenses",
-                      f"home_office.expenses.{name} must be a standard expense with nonnegative integer direct_cents and indirect_cents.")
-                continue
             expenses[name] = {"direct_cents": amounts["direct_cents"],
                               "indirect_cents": amounts["indirect_cents"]}
             if "row_ids" in amounts:
@@ -435,11 +620,13 @@ def schedule_c_snapshot(conn: sqlite3.Connection, *, start: date, end: date, tax
     must omit row_ids and contributions unless the caller opts in with --explain.
     """
     rows = _business_rows(conn, start=start, end=end, tax_year=tax_year)
-    income, returns = _income_lines(rows)
-    groups = _expense_groups(rows)
+    line_labels = _line_labels(tax_year)
+    income, returns = _income_lines(rows, line_labels)
+    groups = _expense_groups(rows, line_labels)
     cogs_rows = [row for row in rows if row["line_number"] == "42"]
     # COGS is capped once across its mappings, matching the Schedule C total.
-    cogs = _expense_line(cogs_rows, cogs=True) if cogs_rows else _line("42", [], {"kind": "cost_of_goods_sold"})
+    cogs = (_expense_line(cogs_rows, label=line_labels.get("42"), cogs=True) if cogs_rows
+            else _line("42", [], {"kind": "cost_of_goods_sold"}))
     cogs = {**cogs, "line_number": "4"}
     line_items = [item for item in groups if item["line_number"] != "42"]
     warnings: list[str] = []
@@ -451,7 +638,7 @@ def schedule_c_snapshot(conn: sqlite3.Connection, *, start: date, end: date, tax
         mileage_summary, contributions = _mileage_summary(conn, rows, tax_year=tax_year, start=start, end=end)
         if mileage_summary["trip_count"] == 0:
             warnings.append(f"Standard mileage method selected but no trips logged for {tax_year}.")
-        label = line_label_for_number(conn, tax_year=tax_year, line_number="9", default="Car and truck expenses")
+        label = line_labels.get("9")
         line_items = [item for item in line_items if item["line_number"] != "9"]
         line_items.append(_line("9", contributions, {"kind": "standard_mileage", "source_table": "mileage_log",
                                                   "rate_cents": mileage_summary["rate_cents"]},
@@ -605,7 +792,8 @@ def _export_other_forms(conn, year: int, facts: list[dict[str, Any]]) -> tuple[d
         if item["status"] in {"missing", "conditional"}:
             blockers.append(_export_blocker(
                 f"document_{item['status']}_{_entry_token(item['issuer_key'])}_{item['doc_type']}",
-                item, f"finance_cli tax doc expected --year {year}",
+                item["summary"], f"finance_cli tax doc expected --year {year}",
+                expectation={key: item.get(key) for key in ("issuer_key", "doc_type", "account_id", "source_id", "status")},
             ))
     payments = tax_payments.list_live_payments(conn, year)
     for payment in payments:
@@ -615,6 +803,7 @@ def _export_other_forms(conn, year: int, facts: list[dict[str, Any]]) -> tuple[d
             f"payment.{_entry_token(payment['id'])}", "payment", provenance=[payment["id"]],
             jurisdiction=payment["jurisdiction"], section="Extension and Other Tax Payments",
             amount_cents=int(payment["amount_cents"]), payment_kind=payment["kind"], included_in_filing=True,
+            period_label=payment["period_label"], paid_on=payment["paid_on"],
         ))
     blockers.extend(tax_payments.payment_readiness_blockers(conn, year))
     carryforwards = tax_prior_year.list_live_carryforwards(conn, year)
@@ -679,14 +868,50 @@ def _ruling_deduction_pct(conn, year: int, number: str, category_id: str | None)
     return min(pcts) if pcts else Decimal(1)
 
 
+def _part_v_rows(conn, line: dict[str, Any], ledger_by_id: dict[str, dict[str, Any]],
+                 ruling_sources: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Schedule C Part V (other expenses): one row per description, summing to the other-expenses line.
+
+    A category on the other-expenses line is described by its name; its rows' deductible cents and any included
+    ruling adjustment for that category add up under it. A ruling with no category is described by its label and a
+    manual adjustment by its reason.
+    """
+    names = {str(row["id"]): str(row["name"]) for row in conn.execute("SELECT id, name FROM categories")}
+    groups: dict[str, dict[str, Any]] = {}
+
+    def add(label: str, cents: int, source_id: str) -> None:
+        group = groups.setdefault(label, {"label": label, "amount_cents": 0, "source_ids": set()})
+        group["amount_cents"] += int(cents)
+        group["source_ids"].add(source_id)
+
+    for item in line["contributions"]:
+        # Rows reach this line through their category's map row, so every contribution is a categorized ledger row.
+        add(names[str(ledger_by_id[str(item["row_id"])]["category_id"])], item["deductible_cents"], str(item["row_id"]))
+    for adjustment in line["adjustments"]:
+        if not adjustment["included"]:
+            continue
+        source = ruling_sources.get(str(adjustment.get("ruling_id"))) if adjustment.get("kind") == "ruling" else None
+        if source is not None:
+            label = names.get(str(source["category_id"])) or str(source["label"] or adjustment["id"])
+        else:
+            label = str(adjustment.get("reason") or adjustment["id"])
+        add(label, adjustment["cents"], str(adjustment["id"]))
+    return [{**group, "source_ids": sorted(group["source_ids"])}
+            for group in sorted(groups.values(), key=lambda group: (-group["amount_cents"], group["label"]))
+            if group["amount_cents"]]
+
+
 def build_filing_export(conn, year: int, rules_path: Path | None = None) -> dict[str, Any]:
     """Build the one canonical filing payload; never write facts or ledger rows."""
     from . import rulings, tax_adjustments
     from .commands.ledger_cmd import compute_ledger_health
     from .db import SCHEMA_VERSION
+    from .tax_intake.questions import CLOSEOUT_ONLY_KEYS
 
     tables = load_year(year)
-    facts = [fact for fact in tax_profile.list_facts(conn, year) if not fact["fact_key"].startswith("prep.")]
+    # Prep-mode facts and closeout-only answers are not part of the return, so not part of what the snapshot hashes.
+    facts = [fact for fact in tax_profile.list_facts(conn, year)
+             if not fact["fact_key"].startswith("prep.") and fact["fact_key"] not in CLOSEOUT_ONLY_KEYS]
     config = tax_profile.get_tax_config(conn, year)
     snapshot = schedule_c_snapshot(
         conn, start=date(year, 1, 1), end=date(year, 12, 31), tax_year=year,
@@ -724,7 +949,9 @@ def build_filing_export(conn, year: int, rules_path: Path | None = None) -> dict
     # Business rows already on Schedule C reach the return through the ledger;
     # a ruling must not re-add them, so the rulings owner drops them from allocation.
     on_schedule_c = {row_id for item in snapshot["lines"] for row_id in item["row_ids"] if row_id in ledger_by_id}
+    ruling_sources: dict[str, dict[str, Any]] = {}
     for item in rulings.list_filing_adjustments(conn, year, exclude_txn_ids=on_schedule_c):
+        ruling_sources[str(item["ruling_id"])] = {"category_id": item["category_id"], "label": item.get("label")}
         line = item["schedule_c_line"]
         if line and not re.fullmatch(r"(?:line_|L)?\d+[a-z]?", str(line), re.IGNORECASE):
             mapped = conn.execute(
@@ -856,14 +1083,16 @@ def build_filing_export(conn, year: int, rules_path: Path | None = None) -> dict
                           for row_id in excluded_ids],
     })
     entries = []
+    other_expenses = tables.schedule_c_line_for("Other expenses")
     for number, line in sorted(lines.items(), key=lambda pair: _line_key(pair[0])):
         if line["filing_cents"] is None:
             continue
         provenance = line["source_ids"]
+        part_v = _part_v_rows(conn, line, ledger_by_id, ruling_sources) if number == other_expenses else []
         entries.append(_export_entry(
             f"schedule_c.line_{number}", "amount", provenance=provenance,
             status="DERIVED" if number in derived_numbers or number == "30" else "CONFIRMED",
-            amount_cents=line["filing_cents"],
+            amount_cents=line["filing_cents"], **({"statement_rows": part_v} if part_v else {}),
         ))
     other_forms, other_entries, other_blockers = _export_other_forms(conn, year, facts)
     other_forms["adjustments"] = other_adjustments
@@ -871,6 +1100,7 @@ def build_filing_export(conn, year: int, rules_path: Path | None = None) -> dict
         entries.append(_export_entry(
             f"adjustment.{_entry_token(adjustment['id'])}", "amount", provenance=[adjustment["id"]],
             section=str(adjustment["form"]), amount_cents=adjustment["cents"],
+            label=tax_adjustments.adjustment_label(adjustment),
         ))
     entries.extend(other_entries)
     blockers.extend(other_blockers)
@@ -925,22 +1155,121 @@ def build_filing_export(conn, year: int, rules_path: Path | None = None) -> dict
     }
     digest = _fingerprint(payload)
     payload["meta"].update(sha256=digest, snapshot_id=None)
-    payload["snapshot"] = {"id": None, "sha256": digest}
+    payload["snapshot"] = _preview_snapshot(conn, year, digest)
     return payload
 
 
-def render_filing_markdown(payload: dict[str, Any]) -> str:
-    lines = [f"# Filing export — {payload['meta']['year']}", "", payload["meta"]["sha256"], "",
-             "## Schedule C and other return entries", "",
-             "| Entry | Cents / choice | Status |", "| --- | ---: | --- |"]
+def _preview_snapshot(conn, year: int, digest: str) -> dict[str, Any]:
+    """The ``snapshot`` block of an export that is not frozen (``tax filing-export`` without ``--freeze``).
+
+    It says it is a preview (``frozen: false``, no id), names the year's frozen snapshot with the same payload
+    sha256 (``matches_frozen``) and the latest frozen one, and gives the command that prints a frozen payload:
+    the matching snapshot's, else the latest's. Freezing replaces the block with the snapshot's own id and version.
+    """
+    frozen = [dict(row) for row in conn.execute(
+        "SELECT id, version, sha256 FROM tax_filing_snapshots WHERE tax_year = ? AND frozen = 1 ORDER BY version DESC",
+        (year,),
+    )]
+    match = next((row for row in frozen if row["sha256"] == digest), None)
+    latest = frozen[0] if frozen else None
+    shown = match or latest
+    return {
+        "id": None, "sha256": digest, "frozen": False,
+        "matches_frozen": {"id": match["id"], "version": match["version"]} if match else None,
+        "latest_frozen": {"id": latest["id"], "version": latest["version"], "sha256": latest["sha256"]} if latest else None,
+        "frozen_payload_command": f"finance_cli tax filing-export --show {shown['id']}" if shown else None,
+    }
+
+
+def _entry_label(entry: dict[str, Any], line_labels: dict[str, str], issuers: dict[str, str]) -> str:
+    """What a return entry is, in the words of the form it goes on; a form box names its payer.
+
+    ``issuers`` maps a document's entry-key token to its issuer (``other_forms.documents`` of the same payload).
+    """
+    key, kind, section = entry["entry_key"], entry["kind"], entry["section"]
+    if key.startswith("schedule_c.line_"):
+        number = key[len("schedule_c.line_"):]
+        return f"Schedule C line {number}: {line_labels[number]}" if number in line_labels else f"Schedule C line {number}"
+    if kind == "payment":
+        period = f" {entry['period_label']}" if entry.get("period_label") else ""
+        return (f"{section}: {entry['jurisdiction']} {str(entry['payment_kind']).replace('_', ' ')} payment{period}, "
+                f"paid {entry['paid_on']}")
+    if kind == "carryforward":
+        return f"{section}: {entry['jurisdiction']} {str(entry['item']).replace('_', ' ')} from TY{entry['from_tax_year']}"
+    if kind == "election":
+        return f"{section}: {key.split('.', 1)[1].replace('_', ' ')}"
+    if key.startswith("doc."):
+        parts = key.split(".")
+        form = f"{section} from {issuers[parts[2]]}"
+        if parts[-1].startswith("page_"):
+            return f"{form} box {parts[-2]} (page {parts[-1][len('page_'):]})"
+        return f"{form} {parts[-2].replace('_', ' ')} {parts[-1].removesuffix('_cents').replace('_', ' ')}"
+    return str(entry["label"]) if key.startswith("adjustment.") else key
+
+
+def filing_entry_rows(payload: dict[str, Any]) -> list[dict[str, str]]:
+    """Each return entry of a filing export as the user reads it: entry key, form label, value in dollars, status.
+
+    Schedule C Part V rows (statement rows under the other-expenses line) follow their line, indented.
+    """
+    line_labels = _line_labels(int(payload["meta"]["year"]))
+    issuers = {_entry_token(doc["id"]): str(doc["issuer_name"] or doc["issuer_key"])
+               for doc in payload["other_forms"]["documents"]}
+    rows = []
     for entry in payload["entry_payload"]:
-        value = entry.get("amount_cents", entry.get("choice", entry.get("text", "")))
-        lines.append(f"| {entry['entry_key']} | {str(value).replace('|', chr(92) + '|')} | {entry['status']} |")
+        if "amount_cents" in entry:
+            value = fmt_dollars(cents_to_dollars(int(entry["amount_cents"])))
+        elif "choice" in entry:
+            choice = entry["choice"]
+            value = ("Yes" if choice else "No") if isinstance(choice, bool) else str(choice)
+        else:
+            value = str(entry.get("text", ""))
+        status = entry["status"].lower().replace("_", " ") + ("" if entry["entry_ready"] else "; do not enter")
+        rows.append({"key": entry["entry_key"], "label": _entry_label(entry, line_labels, issuers), "value": value,
+                     "status": status})
+        if not entry["entry_key"].startswith("schedule_c."):
+            continue
+        for statement in entry.get("statement_rows") or ():
+            rows.append({"key": "", "label": f"  Part V: {statement['label']}",
+                         "value": fmt_dollars(cents_to_dollars(int(statement["amount_cents"]))), "status": ""})
+    return rows
+
+
+def _blocker_text(item: dict[str, Any], year: int) -> str:
+    from .commands import ledger_cmd
+
+    if item["kind"] in ledger_cmd.CHECK_WORDS:
+        detail = ledger_cmd.blocker_text(item, year)
+    else:
+        detail = item["detail"] if isinstance(item["detail"], str) else _canonical_json(item["detail"])
+    return f"{item['kind']}: {detail} Next: {item['next_command']}"
+
+
+def render_filing_markdown(payload: dict[str, Any]) -> str:
+    lines = [f"# Filing export — TY{payload['meta']['year']}", "", f"Payload {payload['meta']['sha256']}", "",
+             "## Schedule C and other return entries", "",
+             "| Entry | Amount / choice | Status |", "| --- | ---: | --- |"]
+    for row in filing_entry_rows(payload):
+        cells = (str(row[name]).replace("|", chr(92) + "|") for name in ("label", "value", "status"))
+        lines.append("| " + " | ".join(cells) + " |")
     lines.extend(["", "## Blockers"])
-    lines.extend(f"- {item['kind']}: {item['detail']} — {item['next_command']}" for item in payload["blockers"])
+    lines.extend(f"- {_blocker_text(item, payload['meta']['year'])}" for item in payload["blockers"])
     if not payload["blockers"]:
         lines.append("None.")
     return "\n".join(lines) + "\n"
+
+
+def render_filing_text(payload: dict[str, Any]) -> list[str]:
+    """The filing export's entries and blockers as terminal lines, from the same rows as the markdown.
+
+    Each line leads with the entry key a readback names the entry by.
+    """
+    rows = filing_entry_rows(payload)
+    widths = {name: max((len(row[name]) for row in rows), default=0) for name in ("key", "label", "value")}
+    lines = [f"  {row['key']:<{widths['key']}}  {row['label']:<{widths['label']}}  "
+             f"{row['value']:>{widths['value']}}  {row['status']}" for row in rows]
+    lines.extend(f"[blocker] {_blocker_text(item, payload['meta']['year'])}" for item in payload["blockers"])
+    return lines
 
 
 def freeze_filing_export(conn, year: int, *, allow_blockers: bool = False, reason: str | None = None,
@@ -968,8 +1297,7 @@ def freeze_filing_export(conn, year: int, *, allow_blockers: bool = False, reaso
         ).fetchone()
         version = int(previous["version"]) + 1 if previous else 1
         snapshot_id = f"tfs_{uuid4().hex}"
-        payload["snapshot"]["id"] = snapshot_id
-        payload["snapshot"]["version"] = version
+        payload["snapshot"] = {"id": snapshot_id, "sha256": payload["meta"]["sha256"], "version": version, "frozen": True}
         payload["meta"]["snapshot_id"] = snapshot_id
         conn.execute(
             """INSERT INTO tax_filing_snapshots
@@ -1001,23 +1329,62 @@ def _filing_snapshot_row(conn, snapshot_id: str):
     return row
 
 
-def verify_filing_snapshot(conn, snapshot_id: str, rules_path: Path | None = None) -> dict[str, Any]:
+def compare_filing_snapshot(conn, snapshot_id: str, rules_path: Path | None = None) -> dict[str, Any]:
+    """Every input of a frozen snapshot against a fresh filing export: what changed since it was frozen."""
     row = _filing_snapshot_row(conn, snapshot_id)
     frozen = json.loads(row["payload_json"])
     current = build_filing_export(conn, int(row["tax_year"]), rules_path=rules_path)
     before = {item["id"]: item for item in frozen["ledger_rows"]}
     after = {item["id"]: item for item in current["ledger_rows"]}
     changed = sorted(key for key in before.keys() | after.keys() if before.get(key) != after.get(key))
+    filed_entries = {entry["entry_key"]: entry for entry in frozen.get("entry_payload") or []}
+    now_entries = {entry["entry_key"]: entry for entry in current.get("entry_payload") or []}
+    entry_changes = [
+        {"entry_key": key, "filed": (filed_entries.get(key) or {}).get("amount_cents"), "now": (now_entries.get(key) or {}).get("amount_cents")}
+        for key in sorted(filed_entries.keys() | now_entries.keys())
+        if (filed_entries.get(key) or {}).get("amount_cents") != (now_entries.get(key) or {}).get("amount_cents")
+        or (key in filed_entries) != (key in now_entries)
+    ]
     ledger_changed = row["ledger_fingerprint"] != current["meta"]["ledger_fingerprint"]
     profile_changed = row["profile_fingerprint"] != current["meta"]["profile_fingerprint"]
     payload_changed = row["sha256"] != current["meta"]["sha256"]
-    stale = ledger_changed or profile_changed or payload_changed
     return {
         "id": snapshot_id, "snapshot_id": snapshot_id, "year": row["tax_year"], "sha256": row["sha256"],
-        "current_sha256": current["meta"]["sha256"], "stale": stale,
-        "status": "stale" if stale else "current", "changed_row_ids": changed,
+        "current_sha256": current["meta"]["sha256"], "changed": ledger_changed or profile_changed or payload_changed,
+        "changed_row_ids": changed, "entry_changes": entry_changes,
         "ledger_changed": ledger_changed, "profile_changed": profile_changed, "payload_changed": payload_changed,
-        "blocker_override_reason": row["blocker_override_reason"],
+        "blocker_override_reason": row["blocker_override_reason"], "frozen_at": row["created_at"],
+    }
+
+
+def verify_filing_snapshot(conn, snapshot_id: str, rules_path: Path | None = None) -> dict[str, Any]:
+    """The single owner of "does this frozen snapshot still match the books": ``current``, ``stale`` or ``filed``.
+
+    ``stale``: the books changed after the freeze, before any handoff of it (``changes`` says what, in the
+    words of :func:`tax_review.snapshot_changes`); the gate treats it as an unmet condition. ``filed``:
+    the snapshot whose return was handed off (``tax_review.last_handoff``) stays the filed return; what was
+    recorded since is ``since_filing``, never staleness, and ``filed.superseded_by`` names a snapshot
+    frozen since for a new filing.
+    """
+    from . import tax_review  # noqa: PLC0415 - tax_review reads this module's comparison back
+
+    comparison = compare_filing_snapshot(conn, snapshot_id, rules_path=rules_path)
+    year = int(comparison["year"])
+    handoff = tax_review.last_handoff(conn, year)
+    filed = handoff is not None and tax_review._sha_equal(handoff["snapshot_sha256"], comparison["sha256"])  # noqa: SLF001
+    since = tax_review.changes_since_filing(conn, year, handoff=handoff, comparison=comparison) if filed else None
+    stale = comparison["changed"] and not filed
+    return {
+        **{key: value for key, value in comparison.items() if key != "changed"},
+        "stale": stale,
+        "status": "filed" if filed else "stale" if stale else "current",
+        "changes": tax_review.snapshot_changes(conn, year, comparison, filed=False) if stale else [],
+        "filed": (
+            {"handed_off_at": handoff["issued_at"], "handed_off_local": handoff["issued_local"], "superseded_by": handoff["superseded_by"]}
+            if filed
+            else None
+        ),
+        "since_filing": since,
     }
 
 
@@ -1028,6 +1395,7 @@ def snapshot_staleness(conn, year: int, rules_path: Path | None = None) -> dict[
         (year,),
     ).fetchone()
     if row is None:
-        return {"id": None, "snapshot_id": None, "sha256": None, "status": "missing", "stale": False,
+        return {"id": None, "snapshot_id": None, "sha256": None, "status": "missing", "stale": False, "changes": [],
+                "filed": None, "since_filing": None,
                 "changed_row_ids": [], "ledger_changed": False, "profile_changed": False, "payload_changed": False}
     return verify_filing_snapshot(conn, row["id"], rules_path=rules_path)

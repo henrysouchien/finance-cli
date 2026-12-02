@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import calendar
 import json
+import shlex
 import uuid
 from argparse import Namespace
 from datetime import date
@@ -362,7 +363,7 @@ def test_pl_unmapped_categories(db_path: Path) -> None:
     assert result["data"]["unmapped"][0]["category_name"] == "Unmapped Biz Category"
 
 
-def test_pl_unclassified_count(db_path: Path) -> None:
+def test_pl_unclassified_count_skips_payments_and_linked_transfer_legs(db_path: Path) -> None:
     with connect(db_path) as conn:
         account_id = _seed_business_account(conn)
         _seed_category(conn, "Unclassified Category")
@@ -382,10 +383,28 @@ def test_pl_unclassified_count(db_path: Path) -> None:
             category_name="Unclassified Category",
             use_type=None,
         )
+        # A card payment and a linked transfer's legs are neither business nor personal: ledger health and
+        # `txn list --use-type NULL` do not ask for their use type, and neither does this warning.
+        _seed_business_txn(
+            conn, account_id=account_id, amount_cents=-5_000, date_str="2026-02-06", category_name=None,
+            use_type=None, is_payment=1,
+        )
+        out_leg = _seed_business_txn(
+            conn, account_id=account_id, amount_cents=-7_000, date_str="2026-02-07", category_name=None, use_type=None,
+        )
+        in_leg = _seed_business_txn(
+            conn, account_id=account_id, amount_cents=7_000, date_str="2026-02-07", category_name=None, use_type=None,
+        )
+        conn.execute(
+            "INSERT INTO transfer_links (id, kind, status, leg_a_txn_id, leg_b_txn_id, amount_cents) "
+            "VALUES ('tl_test', 'own_account', 'matched', ?, ?, 7000)",
+            (out_leg, in_leg),
+        )
         conn.commit()
         result = biz_cmd.handle_pl(_pl_args(month="2026-02"), conn)
 
     assert result["data"]["unclassified_count"] == 1
+    assert "WARNING: Unclassified transactions (NULL use_type): 1" in result["cli_report"]
 
 
 def test_pl_cli_report_sections(db_path: Path) -> None:
@@ -710,15 +729,64 @@ def test_tax_unsupported_cli_filing_status_returns_structured_refusal(db_path: P
         tax_profile.set_fact(conn, 2025, "identity.filing_status", "single")
         conn.commit()
 
+    assert main(["biz", "tax", "--year", "2025", "--filing-status", "qss", "--format", "cli"]) == 0
+    report = capsys.readouterr().out
+    assert ("Filing status 'qss' is not one this estimator models (hoh, mfj, mfs, single), so it estimates "
+            "Schedule C and self-employment tax only.") in report
+    next_lines = [line for line in report.splitlines() if line.startswith("Next:")]
+    assert next_lines == ["Next: finance_cli biz tax --year 2025 --schedule-c-only"]
+
     code, result = _run_cli(["biz", "tax", "--year", "2025", "--filing-status", "qss"], capsys)
     assert code == 0
     summary = result["data"]["tax_summary"]
     assert summary["filing_status"] == "qss"
     assert summary["total_estimated_tax_cents"] is None
     assert summary["quarterly_payment_cents"] is None
-    assert summary["refusal"]["reasons"]
-    assert "tax intake answer" in summary["refusal"]["next_command"]
-    assert "biz tax --year 2025 --schedule-c-only" in summary["refusal"]["next_command"]
+    assert [reason["code"] for reason in summary["refusal"]["reasons"]] == ["unsupported_filing_status"]
+
+    assert main(next_lines[0].removeprefix("Next: finance_cli ").split() + ["--format", "cli"]) == 0
+    assert "Next:" not in capsys.readouterr().out
+
+
+def test_tax_answered_unmodeled_state_says_so_and_points_at_the_estimate_it_can_make(db_path: Path, capsys) -> None:
+    with connect(db_path) as conn:
+        account_id = _seed_business_account(conn)
+        _seed_tax_basics(conn, account_id)
+        tax_profile.set_fact(conn, 2025, "identity.filing_status", "single")
+        tax_profile.set_fact(conn, 2025, "identity.state", "CA")
+        conn.commit()
+
+    assert main(["biz", "tax", "--year", "2025", "--format", "cli"]) == 0
+    report = capsys.readouterr().out
+    assert ("Your resident state is CA (answered). This estimator models only New York state tax, so it estimates "
+            "Schedule C and self-employment tax only; the CA return is figured in your tax software.") in report
+    next_lines = [line for line in report.splitlines() if line.startswith("Next:")]
+    assert next_lines == ["Next: finance_cli biz tax --year 2025 --schedule-c-only"]
+
+    assert main(next_lines[0].removeprefix("Next: finance_cli ").split() + ["--format", "cli"]) == 0
+    estimate = capsys.readouterr().out
+    assert "Schedule C-only SE estimate:" in estimate
+    assert "Next:" not in estimate
+
+
+def test_tax_missing_home_office_input_next_runs_once_the_user_fills_their_values(db_path: Path, capsys) -> None:
+    with connect(db_path) as conn:
+        account_id = _seed_business_account(conn)
+        _seed_tax_basics(conn, account_id)
+        tax_profile.set_fact(conn, 2025, "identity.filing_status", "single")
+        tax_profile.set_fact(conn, 2025, "home_office.method", "actual", status="attested", source="user")
+        conn.commit()
+
+    assert main(["biz", "tax", "--year", "2025", "--format", "cli"]) == 0
+    next_lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("Next:")]
+    assert next_lines == ["Next: finance_cli tax profile set --year 2025 --fact-key home_office.office_sqft "
+                          "--value '<value>' --commit --reason '<reason>'"]
+
+    filled = next_lines[0].replace("'<value>'", "150").replace("'<reason>'", "'office measured'")
+    assert main(shlex.split(filled.removeprefix("Next: finance_cli ")) + ["--format", "cli"]) == 0
+    capsys.readouterr()
+    with connect(db_path) as conn:
+        assert tax_profile.get_fact(conn, 2025, "home_office.office_sqft")["value"] == 150
 
 
 def test_tax_meals_deduction(db_path: Path) -> None:
@@ -822,7 +890,7 @@ def test_tax_unclassified_count_ignores_other_years(db_path: Path) -> None:
 
     assert result["data"]["unclassified_count"] == 0
     assert result["summary"]["unclassified_count"] == 0
-    assert "WARNING: Unclassified transactions (NULL use_type): 0" in result["cli_report"]
+    assert "Unclassified transactions" not in result["cli_report"]
 
 
 def test_tax_cli_report(db_path: Path) -> None:
@@ -1431,8 +1499,6 @@ class TestGoldenOutputs:
             "  Total Operating Expenses                $1,500.00",
             "",
             "NET INCOME                                    $3,500.00",
-            "",
-            "WARNING: Unclassified transactions (NULL use_type): 0",
         ]
 
     def test_cashflow_golden_output(self, db_path: Path) -> None:
@@ -1468,8 +1534,6 @@ class TestGoldenOutputs:
             "",
             "Business Account Balances",
             "  Test Bank Business Checking             $9,000.00",
-            "",
-            "WARNING: Unclassified transactions (NULL use_type): 0",
         ]
 
     def test_forecast_golden_output(self, db_path: Path, monkeypatch) -> None:
@@ -1512,7 +1576,7 @@ class TestGoldenOutputs:
             "  2026-03           $1,200.00",
             "",
         ]
-        assert lines[-1] == "WARNING: Unclassified transactions (NULL use_type): 0"
+        assert "Unclassified transactions" not in result["cli_report"]
         assert result["data"]["unclassified_count"] == 0
         assert "Trend: ↑ $200.00/mo" in result["cli_report"]
         assert "Projected next month: $1,400.00" in result["cli_report"]
@@ -1582,8 +1646,6 @@ class TestGoldenOutputs:
             "  Oct               $0.00     0    none  ",
             "  Nov               $0.00     0    none  ",
             "  Dec               $0.00     0    none  ",
-            "",
-            "WARNING: Unclassified transactions (NULL use_type): 0",
         ]
 
     def test_tax_golden_with_amounts(self, db_path: Path) -> None:
@@ -1596,6 +1658,6 @@ class TestGoldenOutputs:
         report = result["cli_report"]
         assert "SCHEDULE C SUMMARY - Tax Year 2025 (2025)" in report
         assert "Part I: Income" in report
-        assert "Line 1   Gross receipts                          $1,000.00" in report
-        assert "Line 4   Cost of goods sold                      ($200.00)" in report
-        assert "Line 7   Gross income                              $800.00" in report
+        assert "Line 1   Gross receipts or sales                       $1,000.00" in report
+        assert "Line 4   Cost of goods sold                            ($200.00)" in report
+        assert "Line 7   Gross income                                    $800.00" in report

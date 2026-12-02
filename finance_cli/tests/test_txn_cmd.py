@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 from pathlib import Path
 
 import pytest
@@ -122,6 +123,20 @@ def test_list_hides_inactive_by_default_and_include_inactive_shows_them(db_path:
     assert {row["id"] for row in business} == {"a1", "i1"}
 
 
+def test_list_cli_prints_every_returned_row_and_how_to_see_the_rest(db_path: Path, capsys) -> None:
+    # TaxPass7: `--limit 500 --format cli` returned 132 rows but printed 50.
+    _seed_active(db_path, 60)
+    assert main(["txn", "list", "--limit", "60", "--format", "cli"]) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert sum(1 for line in lines if " DUP " in line) == 60
+    assert lines[-1] == "returned=60 total=60"
+
+    assert main(["txn", "list", "--limit", "25", "--offset", "5", "--format", "cli"]) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert sum(1 for line in lines if " DUP " in line) == 25
+    assert lines[-1] == "returned=25 total=60; the next rows: the same command with --offset 30 (or a higher --limit)"
+
+
 def test_list_fields_projects_in_requested_order(db_path: Path, capsys) -> None:
     _seed_list(db_path)
     rows = _listed(["--include-inactive", "--fields", "id,date,amount_cents,inactive_reason"], capsys)
@@ -141,6 +156,18 @@ def test_list_fields_rejects_unknown_and_empty_fields(db_path: Path, capsys) -> 
     out = _fail(["txn", "list", "--fields", "id,not_a_field"], capsys)
     assert "Unknown --fields: not_a_field" in out
     assert "--fields must name at least one field" in _fail(["txn", "list", "--fields", ","], capsys)
+
+
+def test_list_fields_names_the_accepted_fields_in_its_help_and_error(db_path: Path, capsys) -> None:
+    # TaxPass5 asked for `category`; the field is `category_name`, and both the help and the refusal name it.
+    _seed_list(db_path)
+    with pytest.raises(SystemExit):
+        main(["txn", "list", "--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "--fields FIELDS Comma-separated fields to return, any of: id, date," in help_text
+    assert "category_name" in help_text
+    out = _fail(["txn", "list", "--fields", "id,category"], capsys)
+    assert "Unknown --fields: category; valid fields:" in out and "category_name" in out
 
 
 def test_list_ids_file_and_ids_select_exactly_those_rows(db_path: Path, tmp_path: Path, capsys) -> None:
@@ -266,6 +293,21 @@ def test_categorize_ids_file_reason_previews_then_commit_records_reason(db_path:
     assert dining == set(ids[:2])
 
 
+def test_categorize_bulk_preview_next_runs_as_printed(db_path: Path, tmp_path: Path, capsys) -> None:
+    ids = _seed_active(db_path, 2)
+    with connect(db_path) as conn:
+        _category(conn, "Dining")
+        conn.commit()
+    path = _ids_file(tmp_path, ids)
+    preview = _run(
+        ["txn", "categorize", "--bulk", "--ids-file", str(path), "--category", "Dining", "--reason", "user: meals"],
+        capsys,
+    )["data"]
+    assert preview["next"].startswith(f"finance_cli txn categorize --bulk --ids-file {path} ")
+    committed = _run(shlex.split(preview["next"])[1:], capsys)["data"]
+    assert committed["dry_run"] is False and committed["would_change"] == 2
+
+
 def test_categorize_ids_file_and_ids_are_combined(db_path: Path, tmp_path: Path, capsys) -> None:
     ids = _seed_active(db_path, 3)
     with connect(db_path) as conn:
@@ -332,8 +374,8 @@ def test_categorize_remember_writes_rules_only_when_the_batch_commits(db_path: P
 
 def test_commit_rejects_placeholder_reasons(db_path: Path, capsys) -> None:
     ids = _seed_active(db_path, 1)
-    for placeholder in ("...", "<reason>", '"..."'):
-        assert "placeholder" in _fail(
+    for placeholder in ("...", "<reason>", '"..."', "<why>", "user said <why this change>"):
+        assert "replace it with your own words" in _fail(
             ["txn", "deactivate", "--ids", ids[0], "--commit", "--reason", placeholder], capsys
         )
     assert "placeholder" in _fail(

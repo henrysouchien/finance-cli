@@ -68,13 +68,13 @@ def test_handle_expire_transitions_only_old_pending_rows(db_path: Path) -> None:
     assert rows[acted] == ("acted", "2026-03-02 12:00:00")
 
 
-def test_expired_rows_still_affect_chat_cooldown(db_path: Path) -> None:
+def test_expired_rows_still_affect_push_cooldown(db_path: Path) -> None:
     with connect(db_path) as conn:
         _seed_d1(conn)
-        _seed_intervention_log(conn, pattern_id="D-1", fired_at="2026-04-02 12:00:00", surface="agent_prompt")
+        _seed_intervention_log(conn, pattern_id="D-1", fired_at="2026-04-02 12:00:00", surface="telegram")
 
         expired = intervention_cmd.handle_expire(_ns(), conn, now=FROZEN_NOW)
-        result = run_engine(conn, delivery_surface="agent_prompt", now=FROZEN_NOW)
+        result = run_engine(conn, delivery_surface="email", now=FROZEN_NOW)
 
     assert expired["data"]["expired"] == 1
     assert result.interventions == ()

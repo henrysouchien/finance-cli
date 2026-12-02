@@ -611,8 +611,7 @@ def test_handle_tax_refuses_unsupported_profile_with_null_totals(
     refusal = summary["refusal"]
     assert refusal["reasons"]
     assert fact_key in str(refusal["reasons"])
-    assert "tax intake answer" in refusal["next_command"]
-    assert "biz tax --year 2025 --schedule-c-only" in refusal["next_command"]
+    assert refusal["next_command"] == "finance_cli biz tax --year 2025 --schedule-c-only"
     assert data["line_1_gross_receipts_cents"] == 400_000
     assert data["line_31_net_profit_cents"] == 335_000
 
@@ -814,8 +813,7 @@ def test_estimated_tax_bracket_method_refuses_other_income(db_path: Path) -> Non
     assert result["summary"]["estimated_annual_tax_cents"] is None
     assert result["summary"]["estimated_quarterly_payment_cents"] is None
     assert "business.other_income_types" in str(data["refusal"]["reasons"])
-    assert "tax intake answer" in data["refusal"]["next_command"]
-    assert "biz tax --year 2025 --schedule-c-only" in data["refusal"]["next_command"]
+    assert data["refusal"]["next_command"] == "finance_cli biz tax --year 2025 --schedule-c-only"
 
 
 @pytest.mark.parametrize(
@@ -901,8 +899,7 @@ def test_tax_package_other_income_returns_refusal_with_null_totals(db_path: Path
     assert result["summary"]["total_estimated_tax_cents"] is None
     assert result["summary"]["quarterly_payment_cents"] is None
     assert "business.other_income_types" in str(summary["refusal"]["reasons"])
-    assert "tax intake answer" in summary["refusal"]["next_command"]
-    assert "biz tax --year 2025 --schedule-c-only" in summary["refusal"]["next_command"]
+    assert summary["refusal"]["next_command"] == "finance_cli biz tax --year 2025 --schedule-c-only"
     assert result["data"]["schedule_c"]["line_31_net_profit_cents"] == 335_000
 
 
@@ -926,4 +923,7 @@ def test_tax_package_assumptions_and_output_file(db_path: Path, tmp_path: Path) 
     assert output_path.exists()
     text = output_path.read_text(encoding="utf-8")
     assert "Assumptions and limitations" in text
-    assert "WARNING: Unclassified transactions" in result["cli_report"]
+    assert "Assumptions and limitations" in result["cli_report"]
+    # Every row has a use type, so the report raises no unclassified warning.
+    assert result["data"]["unclassified_count"] == 0
+    assert "Unclassified transactions" not in result["cli_report"]

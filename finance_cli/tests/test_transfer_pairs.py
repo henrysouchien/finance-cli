@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 from argparse import Namespace
 from datetime import date
 from pathlib import Path
@@ -8,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from finance_cli import transfer_pairs
+from finance_cli.__main__ import build_parser
 from finance_cli.commands import biz_cmd, txn as txn_cmd
 from finance_cli.db import connect, initialize_database
 from finance_cli.ledger_guard import undo_batch
@@ -136,6 +138,26 @@ def test_card_payment_matches_credit_card_leg(db_path: Path) -> None:
         assert link["kind"] == "card_payment"
         _assert_payment(conn, "pay", use_type=None)
         _assert_payment(conn, "credit", use_type=None)
+
+
+def test_a_card_credit_the_issuer_labels_a_purchase_category_is_no_card_payment(db_path: Path, monkeypatch) -> None:
+    # ImportCheck: a store purchase on checking and an unrelated shoe refund on the card share an amount.
+    monkeypatch.setenv("FINANCE_CLI_DB", str(db_path))
+    (db_path.parent / "rules.yaml").write_text("{}\n", encoding="utf-8")
+    with connect(db_path) as conn:
+        _account(conn, "chk")
+        _account(conn, "card", "credit_card")
+        conn.execute("INSERT OR IGNORE INTO categories (id, name) VALUES ('shop', 'Shopping')")
+        _txn(conn, "store", "chk", "2026-11-10", -4_711, "SYNTH HARDWARE STORE")
+        _txn(conn, "refund", "card", "2026-11-12", 4_711, "SYNTH SHOES REFUND")
+        _txn(conn, "pay", "chk", "2026-12-01", -61_234, "SYNTH CARDCO EPAY 9034")
+        _txn(conn, "thanks", "card", "2026-12-01", 61_234, "Payment Thank You-Mobile")
+        conn.execute("UPDATE transactions SET source_category = 'Shopping' WHERE id = 'refund'")
+        conn.commit()
+
+        preview = detect_transfers(conn, "2026-11-01", "2026-12-31")
+        assert [(m["leg_a_txn_id"], m["leg_b_txn_id"]) for m in preview["matched"]] == [("pay", "thanks")]
+        assert preview["review_count"] == 0
 
 
 def test_processor_payout_via_hook_in_personal_pdf_account(db_path: Path) -> None:
@@ -361,6 +383,36 @@ def test_lag_config_respected(db_path: Path) -> None:
             set_transfer_config(conn, config_updates={"nonsense": 1})
 
 
+def test_detect_asks_nothing_of_a_declared_revenue_platforms_deposits(db_path: Path) -> None:
+    # TaxPass5: Tallyho Payments is where her card sales arrive; its payouts are sales, not transfers to review.
+    with connect(db_path) as conn:
+        _account(conn, "chk")
+        conn.execute(
+            """INSERT INTO tax_profile (id, tax_year, fact_key, value_json, status, source)
+               VALUES ('platforms', 2025, 'business.revenue_platforms', '["Tallyho Payments"]', 'asserted', 'user')"""
+        )
+        _txn(conn, "payout", "chk", "2025-01-07", 95_000, "TALLYHO PAYMENTS PAYOUT")
+        _txn(conn, "other", "chk", "2025-01-08", 40_000, "ACME PAYOUT")
+        conn.commit()
+        args = Namespace(year=2025, date_from=None, date_to=None, commit=False, reason=None, expect_plan=None)
+        preview = txn_cmd.handle_transfers_detect(args, conn)
+        assert [row["leg_a_txn_id"] for row in preview["data"]["review"]] == ["other"]
+        assert "TALLYHO" not in preview["cli_report"]
+
+        # Once Tallyho's own activity is ingested its payouts are transfers from it, and an unpaired one is a question.
+        conn.execute(
+            "INSERT INTO tax_sources (id, tax_year, kind, institution_name) "
+            "VALUES ('tallyho', 2025, 'payment_processor', 'Tallyho Payments, Inc.')"
+        )
+        conn.execute(
+            "INSERT INTO tax_source_evidence (id, source_id, evidence_kind, period, state) "
+            "VALUES ('export', 'tallyho', 'activity_export', '2025', 'acquired')"
+        )
+        conn.commit()
+        again = txn_cmd.handle_transfers_detect(args, conn)
+        assert sorted(row["leg_a_txn_id"] for row in again["data"]["review"]) == ["other", "payout"]
+
+
 def test_counterpart_not_ingested_lands_in_review(db_path: Path) -> None:
     with connect(db_path) as conn:
         _account(conn, "chk")
@@ -570,6 +622,27 @@ def test_window_boundary_ambiguous_component_and_card_purchase_and_matched_rejec
         with pytest.raises(ValueError, match="positive inflow"):
             link_transfer(conn, a="out_neg", external_ref="po_neg_1", reason="neg")
 
+
+@pytest.mark.parametrize("description, payer, names", [
+    ("TALLYHO PAYMENTS PAYOUT", "Tallyho Payments, Inc.", True),
+    ("TAMARACK HEALTH SYS AP PAYMENT", "Tamarack Health Systems", True),
+    ("TAMARACKHEALTHSYSTEMS ACH", "Tamarack Health Systems", True),
+    # Two payers that share a word keep their own deposits.
+    ("TAMARACK HOLDINGS ACH", "Tamarack Health Systems", False),
+    ("TAMARACK HEALTH SYS AP PAYMENT", "Tamarack Holdings LLC", False),
+    ("NORTHWIND SUP PMT", "Northwind Services", False),
+    ("NORTHWIND SUP PMT", "Northwind Supply Co", True),
+    # The first word stands in full and truncations are at least three characters.
+    ("TAM HEALTH SYS", "Tamarack Health Systems", False),
+    ("TAMARACK H S PAYMENT", "Tamarack Health Systems", False),
+    ("MOBILE CHECK DEPOSIT REF 0211", "Tamarack Health Systems", False),
+    # A one-word payer is named only in full.
+    ("COR PAYROLL", "Corvid", False),
+])
+def test_description_names_payer_reads_truncations_without_false_matches(description, payer, names) -> None:
+    assert transfer_pairs.description_names_payer(description, payer) is names
+
+
 def test_cli_transfers_detect_preview_then_commit(db_path: Path) -> None:
     with connect(db_path) as conn:
         _account(conn, "chk")
@@ -581,14 +654,52 @@ def test_cli_transfers_detect_preview_then_commit(db_path: Path) -> None:
         preview = txn_cmd.handle_transfers_detect(preview_args, conn)
         assert preview["data"]["dry_run"] is True
         assert _links(conn) == []
+        assert preview["cli_report"].splitlines()[1:4] == [
+            "To link:",
+            "  card payment (0 day(s) apart):",
+            "    out: 2025-04-10 · Payment · -$25.00 · chk",
+        ]
+        assert "    in:  2025-04-10 · Payment thank you · +$25.00 · card" in preview["cli_report"]
         bad = Namespace(year=2025, date_from=None, date_to=None, commit=True, reason=None, expect_plan=None)
         with pytest.raises(Exception, match="--reason"):
             txn_cmd.handle_transfers_detect(bad, conn)
-        ok = Namespace(
-            year=2025, date_from=None, date_to=None, commit=True, reason="go", expect_plan=preview["data"]["plan_hash"]
-        )
-        result = txn_cmd.handle_transfers_detect(ok, conn)
+        # The printed commit selects the year as the preview did and runs as printed (the user's reason filled in).
+        printed = preview["data"]["next"]
+        plan_hash = preview["data"]["plan_hash"]
+        assert printed.startswith(f"finance_cli txn transfers detect --year 2025 --expect-plan {plan_hash} --commit")
+        ok = build_parser().parse_args(shlex.split(printed.replace('"..."', '"pair 2025 card payments"'))[1:])
+        result = ok.func(ok, conn)
         assert result["data"]["batch_id"] and len(_links(conn, "matched")) == 1
+        assert "Linked:\n  card payment (0 day(s) apart):" in result["cli_report"]
+
+
+def test_cli_transfers_detect_lists_each_review_question_with_its_rows(db_path: Path) -> None:
+    with connect(db_path) as conn:
+        _account(conn, "chk", name="Chase Checking")
+        conn.execute(
+            "INSERT INTO accounts (id, institution_name, account_name, account_type, card_ending) "
+            "VALUES ('card', 'Chase', 'Chase Card', 'credit_card', '9034')"
+        )
+        _txn(conn, "epay_a", "chk", "2026-11-20", -30_000, "SYNTH CARDCO EPAY A")
+        _txn(conn, "epay_b", "chk", "2026-11-21", -30_000, "SYNTH CARDCO EPAY B")
+        _txn(conn, "web", "card", "2026-11-21", 30_000, "Payment Thank You-Web")
+        _txn(conn, "lone", "chk", "2026-11-25", -5_000, "Online transfer to savings")
+        conn.commit()
+        args = Namespace(year=None, date_from="2026-11-01", date_to="2026-11-30", commit=False, reason=None,
+                         expect_plan=None)
+        lines = txn_cmd.handle_transfers_detect(args, conn)["cli_report"].splitlines()
+    review = lines[lines.index("For review:") + 1:]
+    assert review[0].startswith("  card payment, tl_") and "more than one row could be the other side" in review[0]
+    assert sorted(review[1:4]) == [
+        "    2026-11-20 · SYNTH CARDCO EPAY A · -$300.00 · Chase Checking",
+        "    2026-11-21 · Payment Thank You-Web · +$300.00 · Chase Card ••9034",
+        "    2026-11-21 · SYNTH CARDCO EPAY B · -$300.00 · Chase Checking",
+    ]
+    assert review[4].startswith("  own account, tl_") and "no row for the other side is in the ledger" in review[4]
+    assert review[5:7] == [
+        '    matched the description pattern "online transfer"',
+        "    2026-11-25 · Online transfer to savings · -$50.00 · Chase Checking",
+    ]
 
 
 def test_stale_link_superseded_then_unlink_restores_shared_leg_pre_match(db_path: Path) -> None:

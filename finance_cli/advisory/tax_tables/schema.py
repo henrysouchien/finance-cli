@@ -136,6 +136,29 @@ class YearTaxTables:
         except KeyError:
             raise ValueError(f"Unknown filing status: {filing_status!r}") from None
 
+    def schedule_c_line_for(self, label: str) -> str | None:
+        """The line number this year's Schedule C gives ``label``, or None when no line carries it.
+
+        A category's Schedule C line is identified by its label because the IRS renumbers lines between form
+        revisions (other expenses: 27a through TY2024, 27b from TY2025) while the label stays.
+        """
+        wanted = str(label or "").strip()
+        return next((number for number, name in self.schedule_c_lines.items() if name == wanted), None)
+
+    def schedule_c_row_disagreement(self, label: str, line_number: str) -> dict[str, str | None] | None:
+        """How a Schedule C map row's ``label`` and ``line_number`` disagree with this year's form, or None.
+
+        A row agrees when this year's table gives ``label`` the line ``line_number``. Otherwise the result holds
+        ``line_label`` (what the table calls ``line_number``; None when the year has no such line) and
+        ``label_line`` (the line the table gives ``label``; None when no line carries it). Every report labels a
+        line from the table, so a row that disagrees files its amounts under a line the user did not name.
+        """
+        line = str(line_number or "").strip()
+        label_line = self.schedule_c_line_for(label)
+        if label_line is not None and label_line == line:
+            return None
+        return {"line_label": self.schedule_c_lines.get(line), "label_line": label_line}
+
 
 def _clone(value: Any) -> Any:
     return list(value) if isinstance(value, list) else value
@@ -154,6 +177,14 @@ def _bounds(brackets: list[tuple[int, Decimal]]) -> list[tuple[int, int | None, 
         upper = brackets[index + 1][0] if index + 1 < len(brackets) else None
         out.append((int(lower), upper, float(Decimal(rate_pct) / 100)))
     return out
+
+
+def _schedule_c_lines(lines: dict[str, str]) -> dict[str, str]:
+    labels = list(lines.values())
+    duplicates = sorted({label for label in labels if labels.count(label) > 1})
+    if duplicates:
+        raise ValueError(f"schedule_c_lines labels must be unique per year (a label names one line): {duplicates}")
+    return dict(lines)
 
 
 def build_year_tables(year: int, raw: dict[str, dict[str, Any]]) -> YearTaxTables:
@@ -206,7 +237,7 @@ def build_year_tables(year: int, raw: dict[str, dict[str, Any]]) -> YearTaxTable
         nyc_brackets=_with_aliases(canonical("nyc_brackets")),
         nyc_ubt=section("nyc_ubt"),
         form_1099_thresholds=section("form_1099_thresholds"),
-        schedule_c_lines=dict(val("schedule_c_lines")),
+        schedule_c_lines=_schedule_c_lines(val("schedule_c_lines")),
         deadlines=deadlines,
         payment_payee_hints={name: list(hints) for name, hints in section("payment_payee_hints").items()},
         side_filings=list(val("side_filings")),

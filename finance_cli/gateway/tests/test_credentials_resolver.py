@@ -457,7 +457,7 @@ def test_operator_oauth_fallback_is_refused_to_a_non_owner(monkeypatch: pytest.M
         assert client.auth_token == "sk-ant-oat01-fallback"
     finally:
         asyncio.run(client.close())
-    with pytest.raises(NoCredentialError, match="serves only the deployment owner"):
+    with pytest.raises(NoCredentialError, match="Hosted AI isn't enabled on this server yet"):
         asyncio.run(resolver("invite-key", _init_request("2")))
 
 
